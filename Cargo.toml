@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "apps/host-ui/src-tauri",
     "crates/paddesk-protocol",
     "crates/paddesk-display",
     "crates/paddesk-capture",

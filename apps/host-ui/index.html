@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>PadDesk Host</title>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-icon" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+          <rect x="1" y="1" width="38" height="38" rx="10" />
+          <path d="M20 25H8V10h20v8M13 29h6" />
+          <rect x="21" y="18" width="12" height="13" rx="2" />
+        </svg>
+        <div>
+          <h1>PadDesk <span>Host</span></h1>
+          <p>关闭窗口后在系统托盘运行</p>
+        </div>
+      </div>
+      <div class="service">
+        <span class="service-state" id="service-state" role="status"><i></i><span id="service-status">正在读取</span></span>
+        <button class="primary" id="toggle" disabled>启动服务</button>
+      </div>
+    </header>
+
+    <main>
+      <p id="status-message" class="notice" role="status" hidden></p>
+      <section class="pairing notice" id="pairing" aria-labelledby="pair-heading" hidden>
+        <div>
+          <h2 id="pair-heading">新的局域网配对请求</h2>
+          <p><strong id="pair-name"></strong> · 请与客户端核对配对码</p>
+        </div>
+        <output class="pin" id="pair-pin" aria-label="六位配对码"></output>
+        <div class="actions">
+          <button id="reject">拒绝</button>
+          <button class="primary" id="approve">允许配对</button>
+        </div>
+      </section>
+
+      <div class="dashboard">
+        <div class="column">
+          <section class="card network" aria-labelledby="network-heading">
+            <div class="card-header">
+              <svg class="heading-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9a13 13 0 0 1 16 0M7 12a8 8 0 0 1 10 0M10 15a3 3 0 0 1 4 0M12 19h.01" /></svg>
+              <h2 id="network-heading">局域网配对</h2>
+              <span class="tag" id="lan-status">LAN</span>
+            </div>
+            <div class="network-body">
+              <div class="endpoint">
+                <p class="host-name" id="host-name">PadDesk Host</p>
+                <label for="address">本机 IPv4</label>
+                <select class="mono" id="address" disabled><option>等待服务启动</option></select>
+                <div class="port"><span>UDP 端口</span><strong class="mono" id="port">47890</strong></div>
+              </div>
+              <div class="qr" id="qr" aria-label="局域网配对二维码">
+                <span>等待连接</span>
+              </div>
+            </div>
+            <p class="subtle" id="lan-hint">启动服务后可在客户端扫码，或输入地址与端口。</p>
+          </section>
+
+          <section class="card" aria-labelledby="usb-heading">
+            <div class="card-header">
+              <svg class="heading-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-3 3 3-3 3 3M12 15c0-2 6-1 6-5V9m-6 9c0-2-6-1-6-5v-1" /><circle cx="12" cy="20" r="1.5" /><path d="M16.5 6h3v3h-3zM4.5 9h3v3h-3z" /></svg>
+              <h2 id="usb-heading">USB Android 设备</h2>
+              <span class="tag" id="usb-count">0 台</span>
+            </div>
+            <p id="usb-empty" class="empty">启动服务后检测 USB Android 设备。</p>
+            <ul id="usb-list" class="data-list" hidden></ul>
+          </section>
+
+          <section class="card" aria-labelledby="trusted-heading">
+            <div class="card-header">
+              <svg class="heading-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v5c0 5-3.4 8.4-8 10-4.6-1.6-8-5-8-10V6l8-3Zm-3 9 2 2 4-4" /></svg>
+              <h2 id="trusted-heading">已信任设备</h2>
+              <span class="tag" id="trust-count">0 台</span>
+            </div>
+            <p id="trust-empty" class="empty">完成局域网配对后，设备会显示在这里。</p>
+            <ul id="trust-list" class="data-list" hidden></ul>
+          </section>
+        </div>
+
+        <div class="column">
+          <section class="card session" aria-labelledby="session-heading">
+            <div class="card-header">
+              <svg class="heading-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M12 17v4m-4 0h8" /></svg>
+              <h2 id="session-heading">当前副屏</h2>
+              <span id="client-link" class="tag">未连接</span>
+            </div>
+            <div class="client-summary" id="client-summary" hidden>
+              <strong id="client-name"></strong>
+              <span id="client-preset" class="mono"></span>
+            </div>
+            <dl class="telemetry">
+              <div><dt>接收帧率</dt><dd><span id="fps">—</span> <small>FPS</small></dd></div>
+              <div><dt>往返延迟</dt><dd><span id="rtt">—</span> <small>ms</small></dd></div>
+              <div><dt>实时码率</dt><dd><span id="bitrate">—</span> <small>kbps</small></dd></div>
+            </dl>
+            <div class="actions session-actions">
+              <button id="disconnect" disabled>断开（8 秒宽限）</button>
+              <button id="reclaim" class="danger" disabled>立即断开并回收虚拟屏</button>
+            </div>
+          </section>
+
+          <section class="card settings" aria-labelledby="settings-heading">
+            <div class="card-header">
+              <svg class="heading-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16" /><circle cx="9" cy="6" r="2" /><circle cx="15" cy="12" r="2" /><circle cx="10" cy="18" r="2" /></svg>
+              <h2 id="settings-heading">显示与画质</h2>
+            </div>
+            <div class="settings-grid">
+              <label class="field">分辨率
+                <select id="resolution" disabled>
+                  <option value="2880x1800">2880×1800 · Pad 6 Pro</option>
+                  <option value="2160x1350">2160×1350</option>
+                  <option value="1920x1200" selected>1920×1200 · 16:10 办公</option>
+                  <option value="1920x1080">1920×1080</option>
+                </select>
+              </label>
+              <label class="field">刷新率
+                <select id="hz" disabled>
+                  <option value="60">60 Hz</option>
+                  <option value="90">90 Hz</option>
+                  <option value="120">120 Hz</option>
+                </select>
+              </label>
+              <label class="field">视频编码
+                <select id="codec" disabled>
+                  <option value="h264">H.264 · 高兼容</option>
+                  <option value="hevc">HEVC (H.265) · 小米 Pad 推荐</option>
+                </select>
+              </label>
+              <label class="field">显示后端
+                <select id="backend" disabled>
+                  <option value="vdd">开源虚拟屏 (MttVDD)</option>
+                  <option value="mirror">主屏镜像 (Mirror)</option>
+                </select>
+              </label>
+            </div>
+            <div class="switches">
+              <label><input id="enable-usb" type="checkbox" checked disabled /> 启用 USB 直连</label>
+              <label><input id="enable-lan" type="checkbox" checked disabled /> 启用局域网 LAN</label>
+            </div>
+            <p class="subtle" id="settings-hint">画质预设在下次连接协商时生效。</p>
+          </section>
+
+          <section class="card" aria-labelledby="vdd-heading">
+            <div class="card-header">
+              <svg class="heading-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2" /><path d="M9 2v4m6-4v4M9 18v4m6-4v4M2 9h4m-4 6h4m12-6h4m-4 6h4" /></svg>
+              <h2 id="vdd-heading">虚拟显示驱动</h2>
+              <span class="tag">MttVDD</span>
+            </div>
+            <dl class="driver-details">
+              <div><dt>已装版本</dt><dd class="mono" id="vdd-version">—</dd></div>
+              <div><dt>Named Pipe</dt><dd id="vdd-pipe">—</dd></div>
+              <div><dt>可用分辨率</dt><dd id="vdd-resolutions">—</dd></div>
+            </dl>
+            <div class="actions driver-actions">
+              <button id="install" disabled>一键静默安装驱动</button>
+              <span class="subtle" id="vdd-target">需通过 Windows UAC</span>
+            </div>
+            <p class="subtle" id="vdd-detail" hidden></p>
+          </section>
+        </div>
+      </div>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
