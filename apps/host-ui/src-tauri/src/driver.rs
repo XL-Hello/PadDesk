@@ -42,7 +42,7 @@ use windows::{
                 FOLDERID_ProgramData, IsUserAnAdmin, SHGetKnownFolderPath, ShellExecuteExW,
                 KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
             },
-            WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, SW_HIDE},
+            WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, SW_HIDE, SW_SHOWNORMAL},
         },
     },
 };
@@ -347,6 +347,19 @@ pub fn install_elevated() -> Result<(), String> {
             detail.trim()
         ))
     }
+}
+
+pub fn open_display_settings() -> Result<(), String> {
+    let mut launch = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        lpVerb: w!("open"),
+        lpFile: w!("ms-settings:display"),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: Static UTF-16 NUL-terminated strings remain valid for the ShellExecuteExW call.
+    unsafe { ShellExecuteExW(&mut launch) }
+        .map_err(|error| format!("无法打开 Windows 系统屏幕设置：{error}"))
 }
 
 pub fn show_install_error(error: &str) {

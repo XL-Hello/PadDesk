@@ -348,13 +348,27 @@ option { background: var(--bg-raised); }
   display: grid;
   align-content: center;
   gap: 4px;
-  min-height: 68px;
+  min-height: 60px;
   padding: 8px;
   border-radius: 8px;
   background: var(--bg-raised);
 }
 .telemetry dd { font-size: 18px; line-height: 24px; font-weight: 600; overflow-wrap: anywhere; }
 .stream-panel:has(#session:not([hidden])) .telemetry dd { color: var(--accent-soft); }
+.display-settings-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-raised);
+}
+.display-settings-copy { display: grid; gap: 2px; min-width: 0; }
+.display-settings-title { font-weight: 500; line-height: 20px; }
+.display-settings-box button { flex: none; }
 .maintenance { padding-block-start: 4px; }
 .maintenance button { min-height: 32px; padding-inline: 8px; border-color: transparent; color: var(--text-secondary); }
 .maintenance:not(:has(button:not([hidden]))) { display: none; }

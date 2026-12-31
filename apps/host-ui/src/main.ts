@@ -49,6 +49,7 @@ const apply = el<HTMLButtonElement>("apply");
 const disconnect = el<HTMLButtonElement>("disconnect");
 const reclaim = el<HTMLButtonElement>("reclaim");
 const recover = el<HTMLButtonElement>("recover");
+const openDisplaySettings = el<HTMLButtonElement>("open-display-settings");
 const backend = el<HTMLSelectElement>("backend");
 const enableUsb = el<HTMLInputElement>("enable-usb");
 const enableLan = el<HTMLInputElement>("enable-lan");
@@ -625,6 +626,14 @@ for (const button of [reclaim, recover]) {
 }
 install.onclick = () => void run({ command: "install_vdd_driver", button: install, label: "正在安装驱动…",
   region: "vdd-feedback", success: "驱动安装已完成" });
+openDisplaySettings.onclick = async () => {
+  feedback("stream-feedback");
+  try {
+    await invoke("open_display_settings");
+  } catch (error) {
+    feedback("stream-feedback", `! ${String(error)}`, true);
+  }
+};
 
 async function pairingDecision(accept: boolean) {
   const request = latest?.pairingRequest;

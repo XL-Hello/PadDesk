@@ -98,20 +98,25 @@ impl CursorShape {
                     }
                     PointerFormat::MaskedColor => {
                         let offset = x * 4;
+                        let b = row[offset];
+                        let g = row[offset + 1];
+                        let r = row[offset + 2];
                         let alpha = row[offset + 3];
                         if alpha != 0 && alpha != 255 {
                             return Err(InvalidPointerShape);
                         }
-                        let xor = alpha == 255;
-                        (
-                            [
-                                row[offset + 2],
-                                row[offset + 1],
-                                row[offset],
-                                if xor { 0 } else { 255 },
-                            ],
-                            xor,
-                        )
+                        if alpha == 255 {
+                            // In DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, alpha=0xFF means
+                            // `dst = dst XOR rgb`; RGB=(0,0,0) leaves the desktop unchanged
+                            // (transparent background around e.g. I-Beam cursors).
+                            if r == 0 && g == 0 && b == 0 {
+                                ([0, 0, 0, 0], false)
+                            } else {
+                                ([r, g, b, 0], true)
+                            }
+                        } else {
+                            ([r, g, b, 255], false)
+                        }
                     }
                 };
                 // The wire compositor only supports alpha. Approximate XOR with
@@ -185,6 +190,17 @@ mod tests {
         let changed =
             CursorShape::from_dxgi(PointerFormat::MaskedColor, 2, 1, 12, (1, 0), &data).unwrap();
         assert_ne!(shape.id, changed.id);
+    }
+
+    #[test]
+    fn masked_color_treats_zero_rgb_xor_pixels_as_transparent() {
+        // Pixel 0: BGRA (0, 0, 0, 255) -> transparent background (dst XOR 0 == dst).
+        // Pixel 1: BGRA (255, 255, 255, 255) -> visible XOR stroke (e.g. I-Beam).
+        let data = [0, 0, 0, 255, 255, 255, 255, 255];
+        let shape =
+            CursorShape::from_dxgi(PointerFormat::MaskedColor, 2, 1, 8, (0, 0), &data).unwrap();
+        assert_eq!(shape.rgba, [0, 0, 0, 0, 255, 255, 255, 255]);
+        assert_eq!(shape.xor_mask.unwrap(), [0, 1]);
     }
 
     #[test]

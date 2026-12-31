@@ -145,6 +145,11 @@ async fn disconnect_client(reclaim_now: bool, state: State<'_, AppState>) -> Res
 }
 
 #[tauri::command]
+fn open_display_settings() -> Result<(), String> {
+    driver::open_display_settings()
+}
+
+#[tauri::command]
 async fn install_vdd_driver(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     {
         let mut service = state.lock().await;
@@ -348,6 +353,7 @@ pub fn run() {
             revoke_trusted,
             disconnect_client,
             install_vdd_driver,
+            open_display_settings,
         ])
         .build(tauri::generate_context!())
         .expect("failed to initialize PadDesk Host")
