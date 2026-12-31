@@ -21,9 +21,10 @@ use paddesk_codec::{
 };
 use paddesk_display::{display_outputs, DisplayOutput, Orientation, RectI32, VirtualDisplayHandle};
 use paddesk_protocol::{
-    CodecId, ControlMessage, CursorMove, CursorShapeUpdate, DisplayConfigReq, VideoFlags,
+    CodecId, ControlMessage, CursorMove, CursorShapeUpdate, DisplayConfigReq, UsbVideoHeader,
+    VideoFlags,
 };
-use paddesk_transport::{abr::AbrSettings, fec::VideoPacketizer, TransportError, TransportSender};
+use paddesk_transport::{abr::AbrSettings, fec::VideoPacketizer, SessionSender, TransportError};
 use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use windows::{
     core::Interface,
@@ -279,7 +280,7 @@ impl Video {
             .store(settings.fec_parity_ratio.to_bits(), Relaxed);
     }
 
-    pub async fn send_frames(&self, sender: &TransportSender) -> Result<()> {
+    pub async fn send_frames(&self, sender: &SessionSender) -> Result<()> {
         let mut packetizer = VideoPacketizer::default();
         let mut done = self.done.clone();
         loop {
@@ -293,6 +294,24 @@ impl Video {
                 flags.set(VideoFlags::IS_KEYFRAME, frame.idr);
                 flags.set(VideoFlags::IS_STATIC_SHARP, frame.static_sharp);
                 flags.set(VideoFlags::CODEC_HEVC, frame.codec == CodecId::Hevc);
+                if matches!(sender, SessionSender::Usb(_)) {
+                    let header = UsbVideoHeader {
+                        frame_id: id,
+                        capture_ts_us: frame.capture_ts_us as u32,
+                        vflags: flags,
+                        reserved: 0,
+                    };
+                    match sender
+                        .send_usb_video(header, frame.annex_b.into())?
+                        .wait()
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(TransportError::VideoDropped) => self.shared.discontinuity(),
+                        Err(error) => return Err(error.into()),
+                    }
+                    continue;
+                }
                 let max = sender
                     .max_video_datagram_bytes()
                     .context("peer has no QUIC datagram capacity")?;
@@ -311,7 +330,7 @@ impl Video {
                     );
                     let submission = packets
                         .map_err(TransportError::from)
-                        .and_then(|packets| transport.send_video_frame(packets));
+                        .and_then(|packets| transport.send_lan_video(packets));
                     (packetizer, submission)
                 })
                 .await?;
@@ -334,14 +353,14 @@ impl Video {
         }
     }
 
-    pub async fn send_cursor(&self, sender: &TransportSender) -> Result<()> {
+    pub async fn send_cursor(&self, sender: &SessionSender) -> Result<()> {
         tokio::select! {
             result = self.send_shapes(sender) => result,
             result = self.send_moves(sender) => result,
         }
     }
 
-    async fn send_shapes(&self, sender: &TransportSender) -> Result<()> {
+    async fn send_shapes(&self, sender: &SessionSender) -> Result<()> {
         let mut rx = self.cursor.clone();
         rx.mark_changed();
         let mut last_shape = None;
@@ -372,7 +391,7 @@ impl Video {
         }
     }
 
-    async fn send_moves(&self, sender: &TransportSender) -> Result<()> {
+    async fn send_moves(&self, sender: &SessionSender) -> Result<()> {
         let mut rx = self.cursor.clone();
         rx.mark_changed();
         let mut seq = 0u16;

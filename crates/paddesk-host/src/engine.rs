@@ -1,4 +1,12 @@
-use std::{cell::Cell, io::Write, net::IpAddr, path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{
+    collections::HashMap,
+    io::Write,
+    net::IpAddr,
+    path::PathBuf,
+    sync::{atomic::Ordering, Arc, Mutex},
+    thread,
+    time::Duration,
+};
 
 use anyhow::{bail, ensure, Context, Result};
 use crossbeam_channel as channel;
@@ -7,13 +15,16 @@ use paddesk_input::{MouseKeyboardInjector, TouchInjector};
 use paddesk_protocol::*;
 use paddesk_transport::{
     abr::{AbrController, AbrLink},
+    adb::{connect_usb_android, discover_usb_android_devices},
     discovery::{Advertisement, BroadcastAdvertiser, MdnsAdvertiser},
     identity::{DeviceId, Identity, TrustStore},
     quic::QuicTransport,
-    ReceivedMessage, TransportSession,
+    usb_session::{UsbRole, UsbSession},
+    PadDeskSession, ReceivedMessage,
 };
 use tokio::{
-    sync::{oneshot, watch},
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
     time::{self, Instant},
 };
 use windows::Win32::{
@@ -23,17 +34,24 @@ use windows::Win32::{
 
 use crate::{
     video::{CaptureState, Clock, Video},
-    Args, Backend, Source,
+    Backend, Command, ConnectedClient, DisplayPreset, HostConfig, HostController, HostEventRx,
+    HostSnapshot, PairingRequest, Shared, Source,
 };
+
+#[derive(PartialEq, Eq)]
+struct Peer {
+    id: DeviceId,
+    usb_serial: Option<String>,
+}
 
 struct Display {
     backend: Box<dyn VirtualDisplayBackend>,
-    active: Option<(DeviceId, VirtualDisplayHandle, DisplayModeSpec)>,
+    active: Option<(Peer, VirtualDisplayHandle, DisplayModeSpec)>,
     video: Option<(DisplayConfigReq, Video)>,
 }
 
 impl Display {
-    fn attach(&mut self, peer: DeviceId, mode: DisplayModeSpec) -> Result<&VirtualDisplayHandle> {
+    fn attach(&mut self, peer: Peer, mode: DisplayModeSpec) -> Result<&VirtualDisplayHandle> {
         match &mut self.active {
             Some((owner, handle, current)) => {
                 ensure!(*owner == peer, "display reserved for the previous peer");
@@ -122,54 +140,81 @@ impl VirtualDisplayBackend for SyntheticMirror {
     }
 }
 
-pub async fn run(args: Args) -> Result<()> {
-    ensure!(
-        args.width >= 16 && args.height >= 16 && args.hz != 0,
-        "invalid mode limits"
-    );
+pub async fn start(config: HostConfig) -> Result<(HostController, HostEventRx)> {
+    let preset = DisplayPreset {
+        width: config.width,
+        height: config.height,
+        hz: config.hz,
+        codec: config.codec,
+    };
+    preset.validate()?;
     // SAFETY: installs process DPI awareness before creating Win32 input or display resources.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let path = args.state_dir.clone().unwrap_or_else(|| {
+    let path = config.state_dir.clone().unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()))
             .join("PadDesk/host")
     });
     std::fs::create_dir_all(&path)?;
     let identity = Arc::new(Identity::load_or_create(path.join("identity.toml"))?);
     let trust = TrustStore::new(path.join("trusted_devices.toml"));
-    let transport = QuicTransport::listen(args.bind, identity.clone(), trust)?;
+    let transport = config
+        .enable_lan
+        .then(|| QuicTransport::listen(config.bind, identity.clone(), trust.clone()))
+        .transpose()?;
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PadDesk Host".into());
+    let listening = transport
+        .as_ref()
+        .map(QuicTransport::local_addr)
+        .transpose()?;
+    let mut local_ipv4_addresses: Vec<_> = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|address| match address.ip() {
+            IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+            _ => None,
+        })
+        .collect();
+    local_ipv4_addresses.sort_unstable();
+    local_ipv4_addresses.dedup();
     let mut advert = Advertisement::new(identity.discovery_id(), name.clone());
-    advert.port = transport.local_addr()?.port();
-    advert.codecs = vec![format!("{:?}", args.codec).to_lowercase()];
-    let _mdns = if args.bind.ip().is_loopback() {
-        None
-    } else {
-        match MdnsAdvertiser::start(&advert) {
+    if let Some(addr) = listening {
+        advert.port = addr.port();
+        advert.codecs = vec!["h264".into(), "hevc".into()];
+    }
+    let mdns = listening
+        .filter(|addr| !addr.ip().is_loopback())
+        .and_then(|_| match MdnsAdvertiser::start(&advert) {
             Ok(advertiser) => Some(advertiser),
             Err(error) => {
                 eprintln!("mDNS unavailable: {error}");
                 None
             }
-        }
-    };
-    let broadcaster = match args.bind.ip() {
-        IpAddr::V4(ip) if !ip.is_loopback() => match BroadcastAdvertiser::bind(ip, &advert).await {
-            Ok(advertiser) => Some(advertiser),
-            Err(error) => {
-                eprintln!("UDP discovery unavailable: {error}");
-                None
+        });
+    let broadcaster = match listening.map(|addr| addr.ip()) {
+        Some(IpAddr::V4(ip)) if !ip.is_loopback() => {
+            match BroadcastAdvertiser::bind(ip, &advert).await {
+                Ok(advertiser) => Some(advertiser),
+                Err(error) => {
+                    eprintln!("UDP discovery unavailable: {error}");
+                    None
+                }
             }
-        },
+        }
         _ => None,
     };
     let mirror = PhysicalMirrorBackend::default();
-    let backend: Box<dyn VirtualDisplayBackend> = match args.backend {
-        Backend::Vdd => Box::new(VddBackend::default()),
+    let vdd = VddBackend::default();
+    let (vdd_probe_info, vdd_probe_error) = match vdd.probe() {
+        Ok(info) => (Some(info), None),
+        Err(error) => (None, Some(error.to_string())),
+    };
+    let backend: Box<dyn VirtualDisplayBackend> = match config.backend {
+        Backend::Vdd => Box::new(vdd),
         Backend::Mirror
-            if args.source == Source::Synthetic
-                && args.dry_run_input
+            if config.source == Source::Synthetic
+                && config.dry_run_input
                 && !mirror.probe().is_ok_and(|probe| probe.available) =>
         {
             Box::new(SyntheticMirror)
@@ -183,94 +228,294 @@ pub async fn run(args: Args) -> Result<()> {
     };
     display.backend.cleanup_orphans()?;
     let clock = Clock::new()?;
-    let listening = transport.local_addr()?;
-    println!("listening {listening}");
-    std::io::stdout().flush()?;
-    let operation = serve(&args, &transport, &identity, &name, &clock, &mut display);
-    let announce = async {
-        if let Some(advertiser) = broadcaster {
-            if let Err(error) = advertiser.run().await {
-                eprintln!("UDP discovery stopped: {error}");
+    let (snapshot, events) = watch::channel(HostSnapshot {
+        running: true,
+        host_id: identity.device_id(),
+        host_name: name,
+        local_ipv4_addresses,
+        listen_port: listening.map(|addr| addr.port()),
+        vdd_probe_info,
+        vdd_probe_error,
+        connected_client: None,
+        usb_devices: Vec::new(),
+        pairing_request: None,
+        trusted_devices: trust.device_ids()?,
+        display_preset: preset,
+        error: None,
+    });
+    let state = Arc::new(Shared {
+        snapshot,
+        approval: Mutex::new(None),
+        next_request: 1.into(),
+        trust,
+    });
+    let (commands, mut requests) = mpsc::channel(8);
+    let controller = HostController {
+        state: state.clone(),
+        commands,
+        events: events.clone(),
+    };
+    let host = Engine {
+        config,
+        path,
+        clock,
+        state,
+        transport,
+    };
+    tokio::spawn(async move {
+        let _mdns = mdns;
+        let announce = async {
+            if let Some(advertiser) = broadcaster {
+                if let Err(error) = advertiser.run().await {
+                    eprintln!("UDP discovery stopped: {error}");
+                }
             }
-        }
-        std::future::pending::<()>().await;
-    };
-    let result = tokio::select! {
-        result = operation => result,
-        _ = announce => unreachable!("discovery lifetime is bound to host"),
-        signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
-    };
-    let reclaim = display.reclaim();
-    result.and(reclaim)
+            std::future::pending::<()>().await;
+        };
+        let usb = async {
+            if host.config.enable_usb {
+                host.discover_usb().await;
+            }
+            std::future::pending::<()>().await;
+        };
+        let result = tokio::select! {
+            result = host.serve(&mut requests, &mut display) => result,
+            _ = announce => unreachable!("discovery lifetime is bound to host"),
+            _ = usb => unreachable!("USB discovery lifetime is bound to host"),
+        };
+        let reclaim = reclaim_with_retry(&mut display).await;
+        let result = result.and(reclaim);
+        host.state.snapshot.send_modify(|state| {
+            state.running = false;
+            state.connected_client = None;
+            state.pairing_request = None;
+            state.error = result.err().map(|error| format!("{error:#}"));
+        });
+    });
+    Ok((controller, events))
 }
 
-async fn serve(
-    args: &Args,
-    transport: &QuicTransport,
-    identity: &Identity,
-    name: &str,
-    clock: &Clock,
-    display: &mut Display,
-) -> Result<()> {
-    let mut grace = None;
-    loop {
-        let incoming = match grace {
-            Some(deadline) => match time::timeout_at(deadline, transport.incoming()).await {
-                Ok(incoming) => incoming?,
-                Err(_) => {
-                    display.reclaim()?;
-                    grace = None;
-                    continue;
+struct Engine {
+    config: HostConfig,
+    path: PathBuf,
+    clock: Clock,
+    state: Arc<Shared>,
+    transport: Option<QuicTransport>,
+}
+
+struct Incoming {
+    session: PadDeskSession,
+    usb_serial: Option<String>,
+}
+
+impl Engine {
+    async fn discover_usb(&self) {
+        let mut tick = time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let devices = discover_usb_android_devices().await;
+            self.state.snapshot.send_if_modified(|state| {
+                if state.usb_devices == devices {
+                    return false;
                 }
-            },
-            None => transport.incoming().await?,
-        };
-        let deadline = grace.unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
-        let connection = time::timeout_at(deadline, async {
-            let session = transport.accept_incoming(incoming).await?;
-            match negotiate(args, identity, name, &session, display).await {
-                Ok(offer) => Ok((session, offer)),
-                Err(error) => {
-                    session.close();
-                    Err(error)
-                }
-            }
-        })
-        .await;
-        let (session, offer) = match connection {
-            Ok(Ok(accepted)) => accepted,
-            Ok(Err(error)) => {
-                eprintln!("session negotiation: {error:#}");
-                continue;
-            }
-            Err(_) => continue,
-        };
-        let outcome = stream(args, clock, display, &session, offer).await;
-        if let Some((_, video)) = &display.video {
-            video.pause();
+                state.usb_devices = devices;
+                true
+            });
         }
-        session.close();
-        let policy = outcome?;
-        if policy == ReclaimPolicy::ReclaimNow || display.active.is_none() {
-            // Attach may have published a marker before failing. Retry while
-            // this host still owns it, including when active was never set.
-            let mut result = display.reclaim();
-            for _ in 0..3 {
-                if result.is_ok() {
-                    break;
+    }
+
+    async fn accept_usb(&self, reserved: Option<&Peer>) -> Incoming {
+        if !self.config.enable_usb || reserved.is_some_and(|peer| peer.usb_serial.is_none()) {
+            return std::future::pending().await;
+        }
+        let serial = reserved.and_then(|peer| peer.usb_serial.as_deref());
+        let mut tick = time::interval(Duration::from_secs(1));
+        tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        let mut probes = JoinSet::new();
+        let mut active = HashMap::<String, tokio::task::AbortHandle>::new();
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let devices = self.state.snapshot.borrow().usb_devices.clone();
+                    active.retain(|serial, handle| {
+                        let connected = devices.iter().any(|device| device.serial == *serial);
+                        if !connected {
+                            handle.abort();
+                        }
+                        connected
+                    });
+                    for device in devices {
+                        if device.serial.is_empty()
+                            || serial.is_some_and(|reserved| reserved != device.serial)
+                            || active.contains_key(&device.serial)
+                            || (!device.via_nusb && device.adb_state.as_deref() != Some("device"))
+                        {
+                            continue;
+                        }
+                        let key_dir = self.path.clone();
+                        let serial = device.serial.clone();
+                        let handle = probes.spawn(async move {
+                            let tunnel = connect_usb_android(&device, &key_dir).await.ok()?;
+                            Some(Incoming {
+                                session: PadDeskSession::Usb(UsbSession::new(
+                                    tunnel.into_stream(), UsbRole::Host, device.speed.link_type(),
+                                )),
+                                usb_serial: Some(device.serial),
+                            })
+                        });
+                        active.insert(serial, handle);
+                    }
                 }
-                time::sleep(Duration::from_millis(50)).await;
-                result = display.reclaim();
+                probe = probes.join_next_with_id(), if !probes.is_empty() => {
+                    match probe {
+                        Some(Ok((_, Some(incoming)))) => return incoming,
+                        Some(Ok((id, None))) => active.retain(|_, handle| handle.id() != id),
+                        Some(Err(error)) => active.retain(|_, handle| handle.id() != error.id()),
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    async fn accept_lan(&self) -> Result<Incoming> {
+        let Some(transport) = &self.transport else {
+            return std::future::pending().await;
+        };
+        loop {
+            let incoming = transport.incoming().await?;
+            match time::timeout(Duration::from_secs(10), transport.accept_incoming(incoming)).await
+            {
+                Ok(Ok(session)) => {
+                    return Ok(Incoming {
+                        session: session.into(),
+                        usb_serial: None,
+                    })
+                }
+                Ok(Err(error)) => eprintln!("QUIC handshake: {error}"),
+                Err(_) => {}
+            }
+        }
+    }
+
+    async fn serve(
+        &self,
+        commands: &mut mpsc::Receiver<Command>,
+        display: &mut Display,
+    ) -> Result<()> {
+        let mut grace = None;
+        let mut input = None;
+        loop {
+            let next = {
+                let operation = self.serve_next(display, &mut input, grace);
+                tokio::select! {
+                    biased;
+                    command = commands.recv() => Err(command),
+                    result = operation => Ok(result),
+                }
+            };
+            // A controller command cancels any in-flight negotiation or media
+            // work. Join the injector before acknowledging it or reclaiming.
+            if let Some(input) = input.take() {
+                input
+                    .finish()
+                    .release
+                    .context("input release exhausted retries")?;
+            }
+            self.state
+                .snapshot
+                .send_if_modified(|state| state.connected_client.take().is_some());
+            let (policy, command) = match next {
+                Ok(result) => (result?, None),
+                Err(Some(command)) if command.policy.is_some() => (command.policy, Some(command)),
+                Err(_) => break,
+            };
+            let Some(policy) = policy else { continue };
+            if let Some((_, video)) = &display.video {
+                video.pause();
+            }
+            let result = if policy == ReclaimPolicy::ReclaimNow || display.active.is_none() {
+                grace = None;
+                reclaim_with_retry(display).await
+            } else {
+                grace = Some(Instant::now() + Duration::from_secs(self.config.grace_secs));
+                Ok(())
+            };
+            if let Some(command) = command {
+                let _ = command.reply.send(
+                    result
+                        .as_ref()
+                        .copied()
+                        .map_err(|error| format!("{error:#}")),
+                );
             }
             result?;
-            grace = None;
-        } else {
-            grace = Some(Instant::now() + Duration::from_secs(args.grace_secs));
         }
+        Ok(())
+    }
+
+    async fn serve_next(
+        &self,
+        display: &mut Display,
+        input: &mut Option<InputWorker>,
+        grace: Option<Instant>,
+    ) -> Result<Option<ReclaimPolicy>> {
+        let reserved = display.active.as_ref().map(|(peer, _, _)| peer);
+        let accept = async {
+            tokio::select! {
+                incoming = self.accept_lan() => incoming,
+                incoming = self.accept_usb(reserved) => Ok(incoming),
+            }
+        };
+        let incoming = if let Some(deadline) = grace {
+            match time::timeout_at(deadline, accept).await {
+                Ok(incoming) => incoming?,
+                Err(_) => return Ok(Some(ReclaimPolicy::ReclaimNow)),
+            }
+        } else {
+            accept.await?
+        };
+        let preset = self.state.snapshot.borrow().display_preset;
+        let deadline = grace.unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+        let (peer, name, offer) =
+            match time::timeout_at(deadline, self.negotiate(&incoming, display, preset)).await {
+                Ok(Ok(accepted)) => accepted,
+                Ok(Err(error)) => {
+                    eprintln!("session negotiation: {error:#}");
+                    return Ok(None);
+                }
+                Err(_) => return Ok(None),
+            };
+        self.stream(
+            display,
+            input,
+            &incoming,
+            Negotiated {
+                peer,
+                name,
+                offer,
+                preset,
+            },
+        )
+        .await
+        .map(Some)
     }
 }
 
-async fn recv(session: &TransportSession) -> Result<ReceivedMessage> {
+async fn reclaim_with_retry(display: &mut Display) -> Result<()> {
+    let mut result = display.reclaim();
+    for _ in 0..3 {
+        if result.is_ok() {
+            break;
+        }
+        time::sleep(Duration::from_millis(50)).await;
+        result = display.reclaim();
+    }
+    result
+}
+
+async fn recv(session: &PadDeskSession) -> Result<ReceivedMessage> {
     session
         .receiver()
         .recv_control()
@@ -278,94 +523,144 @@ async fn recv(session: &TransportSession) -> Result<ReceivedMessage> {
         .context("control stream closed")
 }
 
-async fn negotiate(
-    args: &Args,
-    identity: &Identity,
-    name: &str,
-    session: &TransportSession,
-    display: &Display,
-) -> Result<DisplayConfigReq> {
-    let frame = recv(session).await?;
-    let ControlMessage::ClientHello(hello) = frame.decode()? else {
-        bail!("expected ClientHello")
-    };
-    ensure!(
-        hello.proto_ver == PROTOCOL_VERSION,
-        "incompatible peer protocol"
-    );
-    ensure!(
-        display
-            .active
-            .as_ref()
-            .is_none_or(|(id, _, _)| *id == session.peer_id()),
-        "host is within reconnect grace period"
-    );
-    let sender = session.sender();
-    let auto = args.auto_trust
-        && frame.header.flags & HELLO_TRUST_LOOPBACK != 0
-        && session.trust_loopback_peer().is_ok();
-    let pair = !auto && (!session.is_trusted() || frame.header.flags & HELLO_PEER_PINNED == 0);
-    let codec = match args.codec {
-        crate::Codec::Hevc => CodecCap::Hevc8Bit,
-        crate::Codec::H264 => CodecCap::H264,
-    };
-    sender
-        .send_control(
-            &ControlMessage::ServerHello(ServerHello {
-                proto_ver: PROTOCOL_VERSION,
-                host_id: identity.device_id(),
-                host_name: name.into(),
-                auth_state: if pair {
-                    AuthState::PairRequired
-                } else {
-                    AuthState::Trusted
-                },
-                encoders: vec![codec],
-                vdd_available: args.backend == Backend::Vdd
-                    && display.backend.probe().is_ok_and(|p| p.available),
-            }),
-            if args.dry_run_input {
-                SERVER_DRY_RUN_INPUT
-            } else {
-                0
-            },
-        )
-        .await?;
-    if pair {
-        let pending = session.start_pairing()?;
-        println!(
-            "Pairing PIN for {}: {}",
-            hello.device_name.escape_default(),
-            pending.pin()
-        );
-        std::io::stdout().flush()?;
-        sender
-            .send_control(&ControlMessage::PairChallenge(pending.message()), 0)
-            .await?;
-        let reply = recv(session).await?;
-        let ControlMessage::PairConfirm(proof) = reply.decode()? else {
-            bail!("expected PairConfirm")
-        };
-        let proof = session.accept_pairing(pending, &proof)?;
-        sender
-            .send_control(&ControlMessage::PairConfirm(proof), 0)
-            .await?;
+struct PairingStatus<'a>(&'a Shared);
+
+impl Drop for PairingStatus<'_> {
+    fn drop(&mut self) {
+        self.0.approval.lock().unwrap().take();
+        self.0
+            .snapshot
+            .send_modify(|state| state.pairing_request = None);
     }
-    let mode = recv(session).await?;
-    let ControlMessage::DisplayConfigReq(mode) = mode.decode()? else {
-        bail!("expected DisplayConfigReq")
-    };
-    Ok(mode)
 }
 
-fn validate_mode(args: &Args, mode: &DisplayConfigReq) -> Result<DisplayModeSpec> {
-    ensure!(mode.codec == args.codec.into(), "codec disabled on host");
+impl Engine {
+    async fn negotiate(
+        &self,
+        incoming: &Incoming,
+        display: &Display,
+        preset: DisplayPreset,
+    ) -> Result<(Peer, String, DisplayConfigReq)> {
+        let session = &incoming.session;
+        let frame = recv(session).await?;
+        let ControlMessage::ClientHello(hello) = frame.decode()? else {
+            bail!("expected ClientHello")
+        };
+        ensure!(
+            hello.proto_ver == PROTOCOL_VERSION,
+            "incompatible peer protocol"
+        );
+        let peer = Peer {
+            id: session.peer_id().context("peer identity unavailable")?,
+            usb_serial: incoming.usb_serial.clone(),
+        };
+        ensure!(
+            display
+                .active
+                .as_ref()
+                .is_none_or(|(owner, _, _)| *owner == peer),
+            "host is within reconnect grace period"
+        );
+        let sender = session.sender();
+        let lan = session.lan();
+        let pair = lan.filter(|lan| {
+            let auto = self.config.auto_trust
+                && frame.header.flags & HELLO_TRUST_LOOPBACK != 0
+                && lan.trust_loopback_peer().is_ok();
+            !auto && (!lan.is_trusted() || frame.header.flags & HELLO_PEER_PINNED == 0)
+        });
+        let codec = match preset.codec {
+            CodecId::Hevc => CodecCap::Hevc8Bit,
+            CodecId::H264 => CodecCap::H264,
+        };
+        let (host_id, host_name) = {
+            let state = self.state.snapshot.borrow();
+            (state.host_id, state.host_name.clone())
+        };
+        let flags = if self.config.dry_run_input {
+            SERVER_DRY_RUN_INPUT
+        } else {
+            0
+        } | if session.link() == LinkType::Usb3 {
+            paddesk_transport::usb_session::SERVER_USB3
+        } else {
+            0
+        };
+        sender
+            .send_control(
+                &ControlMessage::ServerHello(ServerHello {
+                    proto_ver: PROTOCOL_VERSION,
+                    host_id,
+                    host_name,
+                    auth_state: if pair.is_some() {
+                        AuthState::PairRequired
+                    } else {
+                        AuthState::Trusted
+                    },
+                    encoders: vec![codec],
+                    vdd_available: self.config.backend == Backend::Vdd
+                        && display.backend.probe().is_ok_and(|probe| probe.available),
+                }),
+                flags,
+            )
+            .await?;
+
+        if let Some(lan) = pair {
+            let pending = lan.start_pairing()?;
+            let request = PairingRequest {
+                request_id: self.state.next_request.fetch_add(1, Ordering::Relaxed),
+                device_id: peer.id,
+                device_name: hello.device_name.clone(),
+                pin: pending.pin().into(),
+            };
+            let (approve, approval) = oneshot::channel();
+            if self.config.require_pairing_approval {
+                *self.state.approval.lock().unwrap() = Some((request.request_id, approve));
+            }
+            let _status = PairingStatus(&self.state);
+            self.state
+                .snapshot
+                .send_modify(|state| state.pairing_request = Some(request.clone()));
+            if let Some(channel) = &self.config.pairing_requests {
+                let _ = channel.try_send(request);
+            }
+            sender
+                .send_control(&ControlMessage::PairChallenge(pending.message()), 0)
+                .await?;
+            let approval = async {
+                if self.config.require_pairing_approval {
+                    ensure!(approval.await?, "pairing rejected by host operator");
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let (reply, ()) = tokio::try_join!(recv(session), approval)?;
+            let ControlMessage::PairConfirm(proof) = reply.decode()? else {
+                bail!("expected PairConfirm")
+            };
+            let proof = lan.accept_pairing(pending, &proof)?;
+            sender
+                .send_control(&ControlMessage::PairConfirm(proof), 0)
+                .await?;
+        }
+        if lan.is_some() {
+            self.state.refresh_trust()?;
+        }
+        let mode = recv(session).await?;
+        let ControlMessage::DisplayConfigReq(mode) = mode.decode()? else {
+            bail!("expected DisplayConfigReq")
+        };
+        Ok((peer, hello.device_name, mode))
+    }
+}
+
+fn validate_mode(preset: DisplayPreset, mode: &DisplayConfigReq) -> Result<DisplayModeSpec> {
+    ensure!(mode.codec == preset.codec, "codec disabled on host");
     ensure!(
-        (16..=args.width).contains(&mode.width)
+        (16..=preset.width).contains(&mode.width)
             && mode.width.is_multiple_of(2)
-            && (16..=args.height).contains(&mode.height)
+            && (16..=preset.height).contains(&mode.height)
             && mode.height.is_multiple_of(2)
-            && (1..=args.hz).contains(&mode.refresh_hz),
+            && (1..=preset.hz).contains(&mode.refresh_hz),
         "requested mode is outside host limits or not even-sized"
     );
     ensure!(
@@ -381,173 +676,218 @@ fn validate_mode(args: &Args, mode: &DisplayConfigReq) -> Result<DisplayModeSpec
     })
 }
 
-async fn stream(
-    args: &Args,
-    clock: &Clock,
-    display: &mut Display,
-    session: &TransportSession,
-    mode: DisplayConfigReq,
-) -> Result<ReclaimPolicy> {
-    let sender = session.sender();
-    let mut abr = AbrController::new(AbrLink::Lan, mode.target_bitrate_kbps);
-    let prepared = async {
-        let handle = display
-            .attach(session.peer_id(), validate_mode(args, &mode)?)?
-            .clone();
-        let ready = if display
-            .video
-            .as_ref()
-            .is_some_and(|(current, video)| *current == mode && video.is_alive())
-        {
-            let (_, video) = display.video.as_ref().unwrap();
-            video.set_network(abr.settings());
-            video.resume();
-            None
+struct Negotiated {
+    peer: Peer,
+    name: String,
+    offer: DisplayConfigReq,
+    preset: DisplayPreset,
+}
+
+impl Engine {
+    async fn stream(
+        &self,
+        display: &mut Display,
+        input: &mut Option<InputWorker>,
+        incoming: &Incoming,
+        negotiated: Negotiated,
+    ) -> Result<ReclaimPolicy> {
+        let Negotiated {
+            peer,
+            name,
+            offer: mode,
+            preset,
+        } = negotiated;
+        let session = &incoming.session;
+        let sender = session.sender();
+        let link = if session.lan().is_some() {
+            AbrLink::Lan
         } else {
-            display.video.take();
-            let (video, ready) = Video::start(
-                args.source,
-                handle,
-                &mode,
-                *clock,
-                abr.settings().bitrate_kbps,
-            )?;
-            display.video = Some((mode.clone(), video));
-            Some(ready)
+            AbrLink::Usb
         };
-        time::timeout(Duration::from_secs(10), async {
-            if let Some(ready) = ready {
-                ready
+        let mut abr = AbrController::new(link, mode.target_bitrate_kbps);
+        let id = peer.id;
+        let prepared = async {
+            let handle = display.attach(peer, validate_mode(preset, &mode)?)?.clone();
+            let ready = if display
+                .video
+                .as_ref()
+                .is_some_and(|(current, video)| *current == mode && video.is_alive())
+            {
+                let (_, video) = display.video.as_ref().unwrap();
+                video.set_network(abr.settings());
+                video.resume();
+                None
+            } else {
+                display.video.take();
+                let (video, ready) = Video::start(
+                    self.config.source,
+                    handle,
+                    &mode,
+                    self.clock,
+                    abr.settings().bitrate_kbps,
+                )?;
+                display.video = Some((mode.clone(), video));
+                Some(ready)
+            };
+            time::timeout(Duration::from_secs(10), async {
+                if let Some(ready) = ready {
+                    ready
+                        .await
+                        .context("video thread stopped during initialization")??;
+                }
+                Ok::<_, anyhow::Error>(())
+            })
+            .await??;
+            let (_, video) = display.video.as_ref().context("video worker unavailable")?;
+            let mut capture = video.capture_state.clone();
+            let state = *capture.borrow_and_update();
+            let injector = if let CaptureState::Ready(bounds) = state {
+                let mut input = InputWorker::start(bounds, self.config.dry_run_input, capture)?;
+                (&mut input.ready)
                     .await
-                    .context("video thread stopped during initialization")??;
-            }
-            Ok::<_, anyhow::Error>(())
-        })
-        .await??;
-        let (_, video) = display.video.as_ref().context("video worker unavailable")?;
-        let mut capture = video.capture_state.clone();
-        let state = *capture.borrow_and_update();
-        let injector = if let CaptureState::Ready(bounds) = state {
-            let mut input = InputWorker::start(bounds, args.dry_run_input, capture)?;
-            (&mut input.ready)
-                .await
-                .context("input thread stopped during initialization")?;
-            Some(input)
-        } else {
-            None
-        };
-        Ok::<_, anyhow::Error>(injector)
-    }
-    .await;
-    if let Err(error) = sender
-        .send_control(
-            &ControlMessage::DisplayConfigAck(DisplayConfigAck {
-                ok: prepared.is_ok(),
-                applied_w: mode.width,
-                applied_h: mode.height,
-                applied_hz: mode.refresh_hz,
-                applied_codec: mode.codec,
-                color_range: ColorRange::Limited,
-                error_msg: prepared.as_ref().err().map(|error| format!("{error:#}")),
-            }),
-            0,
-        )
-        .await
-    {
-        eprintln!("display configuration ACK: {error}");
-        return Ok(ReclaimPolicy::ReclaimNow);
-    }
-    if prepared.is_err() {
-        // Allow the reliable rejection to reach the peer before closing QUIC.
-        let _ = time::timeout(Duration::from_secs(1), recv(session)).await;
-    }
-    let mut input = match prepared {
-        Ok(input) => input,
-        Err(error) => {
-            eprintln!("session preparation: {error:#}");
+                    .context("input thread stopped during initialization")?;
+                Some(input)
+            } else {
+                None
+            };
+            Ok::<_, anyhow::Error>(injector)
+        }
+        .await;
+        if let Err(error) = sender
+            .send_control(
+                &ControlMessage::DisplayConfigAck(DisplayConfigAck {
+                    ok: prepared.is_ok(),
+                    applied_w: mode.width,
+                    applied_h: mode.height,
+                    applied_hz: mode.refresh_hz,
+                    applied_codec: mode.codec,
+                    color_range: ColorRange::Limited,
+                    error_msg: prepared.as_ref().err().map(|error| format!("{error:#}")),
+                }),
+                0,
+            )
+            .await
+        {
+            eprintln!("display configuration ACK: {error}");
             return Ok(ReclaimPolicy::ReclaimNow);
         }
-    };
-    let (_, video) = display.video.as_ref().context("video worker unavailable")?;
-    let heartbeat = Cell::new(Instant::now());
-    let mut release_error = None;
-    let outcome = tokio::select! {
-        biased;
-        result = watch_heartbeat(&heartbeat) => result,
-        result = control(session, clock, &mut abr, video, &heartbeat) => result,
-        result = receive_input(session, &mut input, video, &heartbeat, args.dry_run_input, &mut release_error) => result,
-        result = video.ended() => result,
-        result = video.send_frames(&sender) => result.map(|()| ReclaimPolicy::GracePeriod),
-        result = video.send_cursor(&sender) => result.map(|()| ReclaimPolicy::GracePeriod),
-    };
-    if let Some(input) = input.take() {
-        if let Err(error) = input.finish().release {
-            release_error = Some(error);
+        if prepared.is_err() {
+            // Allow the reliable rejection to reach the peer before closing QUIC.
+            let _ = time::timeout(Duration::from_secs(1), recv(session)).await;
         }
+        *input = match prepared {
+            Ok(input) => input,
+            Err(error) => {
+                eprintln!("session preparation: {error:#}");
+                return Ok(ReclaimPolicy::ReclaimNow);
+            }
+        };
+        let (_, video) = display.video.as_ref().context("video worker unavailable")?;
+        self.state.snapshot.send_modify(|state| {
+            state.connected_client = Some(ConnectedClient {
+                device_id: id,
+                device_name: name,
+                link: session.link(),
+                usb_serial: incoming.usb_serial.clone(),
+                width: mode.width,
+                height: mode.height,
+                hz: mode.refresh_hz,
+                codec: mode.codec,
+                rx_fps_x10: 0,
+                rtt_us: 0,
+                bitrate_kbps: abr.settings().bitrate_kbps,
+            });
+        });
+        let heartbeat = Mutex::new(Instant::now());
+        let mut release_error = None;
+        let outcome = tokio::select! {
+            biased;
+            result = watch_heartbeat(&heartbeat) => result,
+            result = self.control(session, &mut abr, video, &heartbeat) => result,
+            result = receive_input(session, input, video, &heartbeat, self.config.dry_run_input, &mut release_error) => result,
+            result = video.ended() => result,
+            result = video.send_frames(&sender) => result.map(|()| ReclaimPolicy::GracePeriod),
+            result = video.send_cursor(&sender) => result.map(|()| ReclaimPolicy::GracePeriod),
+        };
+        if let Some(input) = input.take() {
+            if let Err(error) = input.finish().release {
+                release_error = Some(error);
+            }
+        }
+        if let Some(error) = release_error {
+            return Err(error)
+                .context("input release exhausted retries; host stopped accepting new sessions");
+        }
+        let mut policy = outcome.unwrap_or_else(|error| {
+            eprintln!("session ended: {error:#}");
+            ReclaimPolicy::GracePeriod
+        });
+        if !video.is_alive() || matches!(*video.capture_state.borrow(), CaptureState::Recovering) {
+            policy = ReclaimPolicy::ReclaimNow;
+        }
+        Ok(policy)
     }
-    if let Some(error) = release_error {
-        return Err(error)
-            .context("input release exhausted retries; host stopped accepting new sessions");
-    }
-    let mut policy = outcome.unwrap_or_else(|error| {
-        eprintln!("session ended: {error:#}");
-        ReclaimPolicy::GracePeriod
-    });
-    if !video.is_alive() || matches!(*video.capture_state.borrow(), CaptureState::Recovering) {
-        policy = ReclaimPolicy::ReclaimNow;
-    }
-    Ok(policy)
 }
 
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
 
-async fn watch_heartbeat(heartbeat: &Cell<Instant>) -> Result<ReclaimPolicy> {
+async fn watch_heartbeat(heartbeat: &Mutex<Instant>) -> Result<ReclaimPolicy> {
     loop {
-        time::sleep_until(heartbeat.get() + HEARTBEAT_TIMEOUT).await;
+        let deadline = *heartbeat.lock().unwrap() + HEARTBEAT_TIMEOUT;
+        time::sleep_until(deadline).await;
         ensure!(
-            Instant::now() < heartbeat.get() + HEARTBEAT_TIMEOUT,
+            Instant::now() < *heartbeat.lock().unwrap() + HEARTBEAT_TIMEOUT,
             "application heartbeat timed out after 2 seconds"
         );
     }
 }
 
-async fn control(
-    session: &TransportSession,
-    clock: &Clock,
-    abr: &mut AbrController,
-    video: &Video,
-    heartbeat: &Cell<Instant>,
-) -> Result<ReclaimPolicy> {
-    let sender = session.sender();
-    loop {
-        let frame = recv(session).await?;
-        heartbeat.set(Instant::now());
-        let now = clock.micros()?;
-        match frame.decode()? {
-            ControlMessage::Ping(ping) => {
-                sender
-                    .send_control(
-                        &ControlMessage::Pong(Pong {
-                            seq: ping.seq,
-                            client_tx_us: ping.client_tx_us,
-                            host_rx_us: now,
-                            host_tx_us: clock.micros()?,
-                        }),
-                        0,
-                    )
-                    .await?;
-            }
-            ControlMessage::TelemetryReport(report) => {
-                let previous = abr.settings();
-                let settings = abr.update(&report);
-                if settings != previous {
-                    video.set_network(settings);
+impl Engine {
+    async fn control(
+        &self,
+        session: &PadDeskSession,
+        abr: &mut AbrController,
+        video: &Video,
+        heartbeat: &Mutex<Instant>,
+    ) -> Result<ReclaimPolicy> {
+        let sender = session.sender();
+        loop {
+            let frame = recv(session).await?;
+            *heartbeat.lock().unwrap() = Instant::now();
+            let now = self.clock.micros()?;
+            match frame.decode()? {
+                ControlMessage::Ping(ping) => {
+                    sender
+                        .send_control(
+                            &ControlMessage::Pong(Pong {
+                                seq: ping.seq,
+                                client_tx_us: ping.client_tx_us,
+                                host_rx_us: now,
+                                host_tx_us: self.clock.micros()?,
+                            }),
+                            0,
+                        )
+                        .await?;
                 }
+                ControlMessage::TelemetryReport(report) => {
+                    self.state.snapshot.send_modify(|state| {
+                        if let Some(client) = &mut state.connected_client {
+                            client.rx_fps_x10 = report.rx_fps_x10;
+                            client.rtt_us = report.rtt_us;
+                            client.bitrate_kbps = report.rx_kbps;
+                        }
+                    });
+                    let previous = abr.settings();
+                    let settings = abr.update(&report);
+                    if settings != previous {
+                        video.set_network(settings);
+                    }
+                }
+                ControlMessage::SessionControl(SessionControl {
+                    action: SessionAction::Disconnect(policy),
+                }) => return Ok(policy),
+                _ => {}
             }
-            ControlMessage::SessionControl(SessionControl {
-                action: SessionAction::Disconnect(policy),
-            }) => return Ok(policy),
-            _ => {}
         }
     }
 }
@@ -559,14 +899,15 @@ enum Input {
 }
 
 async fn receive_input(
-    session: &TransportSession,
+    session: &PadDeskSession,
     worker: &mut Option<InputWorker>,
     video: &Video,
-    heartbeat: &Cell<Instant>,
+    heartbeat: &Mutex<Instant>,
     dry: bool,
     release_error: &mut Option<anyhow::Error>,
 ) -> Result<ReclaimPolicy> {
     let mut capture = video.capture_state.clone();
+    let receiver = session.receiver();
     loop {
         let state = *capture.borrow_and_update();
         match state {
@@ -599,12 +940,12 @@ async fn receive_input(
                 exit.injection?;
                 bail!("input worker stopped");
             }
-            frame = session.receiver().recv_input() => frame?,
+            frame = receiver.recv_input() => frame?,
         };
         let Some(frame) = frame else {
             return Ok(ReclaimPolicy::GracePeriod);
         };
-        heartbeat.set(Instant::now());
+        *heartbeat.lock().unwrap() = Instant::now();
         let event = match frame.decode()? {
             ControlMessage::MouseEvent(event) => Input::Mouse(event),
             ControlMessage::TouchFrame(event) => Input::Touch(event),
@@ -795,27 +1136,31 @@ fn retry_release(mut release: impl FnMut() -> Result<()>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
 
     #[test]
     fn display_mode_explicitly_rejects_every_non_landscape_orientation() {
-        let args = Args::parse_from(["paddesk-host"]);
+        let preset = DisplayPreset {
+            width: 1920,
+            height: 1200,
+            hz: 60,
+            codec: CodecId::H264,
+        };
         let mut mode = DisplayConfigReq {
             width: 640,
             height: 400,
             refresh_hz: 60,
             orientation: 0,
-            codec: args.codec.into(),
+            codec: preset.codec,
             quality_preset: QualityPreset::SharpOffice,
             target_bitrate_kbps: 12_000,
         };
         assert_eq!(
-            validate_mode(&args, &mode).unwrap().orientation,
+            validate_mode(preset, &mode).unwrap().orientation,
             Orientation::Landscape
         );
         for orientation in [1, 2, 3, 255] {
             mode.orientation = orientation;
-            assert!(validate_mode(&args, &mode)
+            assert!(validate_mode(preset, &mode)
                 .unwrap_err()
                 .to_string()
                 .contains("Only Landscape"));
@@ -827,14 +1172,12 @@ mod tests {
         use paddesk_transport::{quic::QuicAddress, Transport};
 
         let scratch = tempfile::tempdir().unwrap();
-        let args = Args::parse_from([
-            "paddesk-host",
-            "--backend",
-            "mirror",
-            "--source",
-            "synthetic",
-            "--dry-run-input",
-        ]);
+        let config = HostConfig {
+            backend: Backend::Mirror,
+            source: Source::Synthetic,
+            dry_run_input: true,
+            ..HostConfig::default()
+        };
         let bind = "127.0.0.1:0".parse().unwrap();
         let host_id = Arc::new(Identity::load_or_create(scratch.path().join("host.toml")).unwrap());
         let client_id =
@@ -859,6 +1202,8 @@ mod tests {
         let (host, client) = (host.unwrap(), client.unwrap());
         host.trust_loopback_peer().unwrap();
         client.trust_loopback_peer().unwrap();
+        let host = PadDeskSession::from(host);
+        let client = PadDeskSession::from(client);
         // The client opens the control stream and keeps QUIC alive without
         // sending any application-level control traffic after the setup probe.
         client
@@ -876,7 +1221,6 @@ mod tests {
             recv(&host).await.unwrap().decode().unwrap(),
             ControlMessage::Ping(_)
         ));
-        let clock = Clock::new().unwrap();
         let mut display = Display {
             backend: Box::new(SyntheticMirror),
             active: None,
@@ -912,9 +1256,25 @@ mod tests {
                 .unwrap();
             Instant::now()
         };
+        let id = host.peer_id().unwrap();
+        let incoming = Incoming {
+            session: host,
+            usb_serial: None,
+        };
+        let engine = test_engine(config, scratch.path().into(), id);
+        let mut input = None;
+        let negotiated = Negotiated {
+            peer: Peer {
+                id,
+                usb_serial: None,
+            },
+            name: "silent peer".into(),
+            offer: mode,
+            preset: engine.state.snapshot.borrow().display_preset,
+        };
         let (outcome, start) = time::timeout(Duration::from_secs(12), async {
             tokio::join!(
-                stream(&args, &clock, &mut display, &host, mode),
+                engine.stream(&mut display, &mut input, &incoming, negotiated),
                 client_probe
             )
         })
@@ -927,6 +1287,137 @@ mod tests {
             .is_err());
         assert!(display.active.is_some());
         display.reclaim().unwrap();
+    }
+
+    fn test_engine(config: HostConfig, path: PathBuf, id: DeviceId) -> Engine {
+        let (snapshot, _) = watch::channel(HostSnapshot {
+            running: true,
+            host_id: id,
+            host_name: "test host".into(),
+            local_ipv4_addresses: Vec::new(),
+            listen_port: None,
+            vdd_probe_info: None,
+            vdd_probe_error: None,
+            connected_client: None,
+            usb_devices: Vec::new(),
+            pairing_request: None,
+            trusted_devices: Vec::new(),
+            display_preset: DisplayPreset {
+                width: config.width,
+                height: config.height,
+                hz: config.hz,
+                codec: config.codec,
+            },
+            error: None,
+        });
+        Engine {
+            config,
+            clock: Clock::new().unwrap(),
+            state: Arc::new(Shared {
+                snapshot,
+                approval: Mutex::new(None),
+                next_request: 1.into(),
+                trust: TrustStore::new(path.join("trust.toml")),
+            }),
+            path,
+            transport: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn controller_approves_lan_pairing_revokes_pin_and_shuts_down() {
+        use paddesk_transport::{quic::QuicAddress, Transport};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let (notices, mut pairing) = mpsc::channel(1);
+        let (host, mut events) = start(HostConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            enable_usb: false,
+            backend: Backend::Mirror,
+            source: Source::Synthetic,
+            dry_run_input: true,
+            state_dir: Some(scratch.path().join("host")),
+            pairing_requests: Some(notices),
+            ..HostConfig::default()
+        })
+        .await
+        .unwrap();
+        let initial = host.snapshot();
+        let address = QuicAddress {
+            addr: ([127, 0, 0, 1], initial.listen_port.unwrap()).into(),
+            expected_id: Some(paddesk_transport::identity::discovery_id(initial.host_id)),
+        };
+        let identity =
+            Arc::new(Identity::load_or_create(scratch.path().join("client.toml")).unwrap());
+        let client = QuicTransport::client(
+            ([127, 0, 0, 1], 0).into(),
+            identity.clone(),
+            TrustStore::new(scratch.path().join("client-trust.toml")),
+        )
+        .unwrap();
+        time::timeout(Duration::from_secs(5), async {
+            let client: PadDeskSession = client.connect(address).await.unwrap().into();
+            let tx = client.sender();
+            tx.send_control(
+                &ControlMessage::ClientHello(ClientHello {
+                    proto_ver: PROTOCOL_VERSION,
+                    device_id: identity.device_id(),
+                    device_name: "LAN test client".into(),
+                    platform: Platform::Windows,
+                    screen_w: 640,
+                    screen_h: 400,
+                    max_refresh_hz: 60,
+                    dpi: 96,
+                    decoders: vec![CodecCap::H264],
+                    link_hint: LinkType::Lan,
+                }),
+                0,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(recv(&client).await.unwrap().decode().unwrap(),
+                ControlMessage::ServerHello(hello) if hello.auth_state == AuthState::PairRequired));
+            let frame = recv(&client).await.unwrap();
+            let ControlMessage::PairChallenge(challenge) = frame.decode().unwrap() else {
+                panic!("expected PairChallenge");
+            };
+            let request = pairing.recv().await.unwrap();
+            assert_eq!(
+                host.snapshot().pairing_request.unwrap().request_id,
+                request.request_id
+            );
+            let lan = client.lan().unwrap();
+            let reply = lan.answer_pairing(&challenge, &request.pin).unwrap();
+            tx.send_control(&ControlMessage::PairConfirm(reply), 0)
+                .await
+                .unwrap();
+            assert!(time::timeout(Duration::from_millis(40), recv(&client))
+                .await
+                .is_err());
+            host.approve_pairing(request.request_id, true).unwrap();
+            let frame = recv(&client).await.unwrap();
+            let ControlMessage::PairConfirm(proof) = frame.decode().unwrap() else {
+                panic!("expected PairConfirm");
+            };
+            lan.finish_pairing(&challenge, &request.pin, &proof)
+                .unwrap();
+            events
+                .wait_for(|state| state.trusted_devices.contains(&identity.device_id()))
+                .await
+                .unwrap();
+            assert!(host.revoke_trusted_device(identity.device_id()).unwrap());
+            assert!(host.snapshot().trusted_devices.is_empty());
+
+            host.update_display_preset(2160, 1350, 90, CodecId::Hevc)
+                .unwrap();
+            assert_eq!(host.snapshot().display_preset.hz, 90);
+            host.disconnect_client(true).await.unwrap();
+            client.closed().await;
+            host.shutdown().await.unwrap();
+            assert!(!host.snapshot().running);
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

@@ -13,11 +13,17 @@
 #![forbid(unsafe_code)]
 
 pub mod abr;
+#[cfg(not(target_os = "android"))]
+pub mod adb;
 pub mod discovery;
 pub mod fec;
 pub mod identity;
 pub mod quic;
+mod session;
 pub mod usb;
+pub mod usb_session;
+
+pub use session::{PadDeskSession, SessionReceiver, SessionSender};
 
 pub use quic::{
     Datagram, ReceivedMessage, TransportError, TransportReceiver, TransportSender, TransportSession,

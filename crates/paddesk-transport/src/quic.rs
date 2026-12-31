@@ -31,6 +31,8 @@ const PIN_EXPORTER_LABEL: &[u8] = b"EXPORTER-PadDesk-v1-Pairing";
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
     #[error(transparent)]
+    Usb(#[from] crate::usb::UsbError),
+    #[error(transparent)]
     Io(#[from] io::Error),
     #[error(transparent)]
     Tls(#[from] rustls::Error),
@@ -221,14 +223,14 @@ enum Role {
 }
 
 #[derive(Clone, Copy)]
-enum Lane {
+pub(crate) enum Lane {
     Control,
     Cursor,
     Input,
 }
 
 impl Lane {
-    fn max_payload(self) -> usize {
+    pub(crate) fn max_payload(self) -> usize {
         match self {
             Self::Control => 1024 * 1024,
             Self::Cursor => 2 * 1024 * 1024,
@@ -236,7 +238,7 @@ impl Lane {
         }
     }
 
-    fn allows(self, kind: MessageType) -> bool {
+    pub(crate) fn allows(self, kind: MessageType) -> bool {
         use MessageType::*;
         match self {
             Self::Control => matches!(
@@ -904,6 +906,7 @@ impl TransportReceiver {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Datagram {
     VideoShard(Bytes),
+    UsbVideo(crate::fec::ReassembledFrame),
     CursorMove(CursorMove),
 }
 
@@ -922,7 +925,7 @@ impl ReceivedMessage {
     }
 }
 
-fn encode_message(
+pub(crate) fn encode_message(
     lane: Lane,
     message: &ControlMessage<'_>,
     flags: u8,

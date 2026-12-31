@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow = "1"
+bytes.workspace = true
 lz4_flex = "0.11"
 paddesk-protocol = { path = "../paddesk-protocol" }
 paddesk-transport = { path = "../paddesk-transport" }

@@ -145,16 +145,7 @@ impl TrustStore {
             return Err(IdentityError::PinMismatch);
         }
 
-        let mut lock_name = self.path.as_os_str().to_owned();
-        lock_name.push(".lock");
-        create_parent(&self.path)?;
-        let lock = OpenOptions::new()
-            .write(true)
-            .read(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_name)?;
-        lock.lock()?;
+        let _lock = self.lock()?;
         let mut pins = self.read()?;
         let id = hex::encode(id);
         if let Some(existing) = pins.get(&id) {
@@ -165,7 +156,48 @@ impl TrustStore {
             };
         }
         pins.insert(id, hex::encode(sha256));
-        let temporary = write_temp(&self.path, &serde_json::to_vec_pretty(&pins)?)?;
+        self.write(&pins)
+    }
+
+    pub fn device_ids(&self) -> Result<Vec<DeviceId>, IdentityError> {
+        self.read()?
+            .into_iter()
+            .map(|(key, value)| {
+                let id = device_id(decode_fingerprint(value)?);
+                if key != hex::encode(id) {
+                    return Err(IdentityError::PinMismatch);
+                }
+                Ok(id)
+            })
+            .collect()
+    }
+
+    pub fn revoke(&self, id: DeviceId) -> Result<bool, IdentityError> {
+        let _lock = self.lock()?;
+        let mut pins = self.read()?;
+        if pins.remove(&hex::encode(id)).is_none() {
+            return Ok(false);
+        }
+        self.write(&pins)?;
+        Ok(true)
+    }
+
+    fn lock(&self) -> Result<fs::File, IdentityError> {
+        let mut lock_name = self.path.as_os_str().to_owned();
+        lock_name.push(".lock");
+        create_parent(&self.path)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .read(true)
+            .create(true)
+            .truncate(false)
+            .open(lock_name)?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    fn write(&self, pins: &BTreeMap<String, String>) -> Result<(), IdentityError> {
+        let temporary = write_temp(&self.path, &serde_json::to_vec_pretty(pins)?)?;
         temporary.persist(&self.path).map_err(|error| error.error)?;
         Ok(())
     }

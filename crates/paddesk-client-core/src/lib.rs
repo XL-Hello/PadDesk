@@ -19,7 +19,8 @@ use paddesk_transport::{
     fec::{ReassembledFrame, VideoEvent, VideoReassembler},
     identity::{DiscoveryId, Identity, TrustStore},
     quic::{QuicAddress, QuicTransport},
-    Datagram, ReceivedMessage, Transport, TransportError, TransportSession,
+    usb_session::{UsbRole, UsbSession},
+    Datagram, PadDeskSession, ReceivedMessage, Transport, TransportError,
 };
 use tokio::{
     sync::{mpsc, watch, Notify},
@@ -44,6 +45,57 @@ pub struct ClientConfig {
     pub mode: DisplayConfigReq,
     pub pin: Option<String>,
     pub trust_loopback: bool,
+}
+
+pub struct UsbClientConfig {
+    pub state_dir: std::path::PathBuf,
+    pub device_name: String,
+    pub platform: Platform,
+    pub mode: DisplayConfigReq,
+}
+
+pub async fn connect_lan(path: &Path, config: ClientConfig) -> Result<Client> {
+    Client::connect(path, config).await
+}
+
+/// Accept one connection on the supplied, authorized USB byte stream.
+pub async fn serve_usb_tunnel(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    config: UsbClientConfig,
+) -> Result<Client> {
+    let epoch = Instant::now();
+    std::fs::create_dir_all(&config.state_dir)?;
+    let identity = Identity::load_or_create(config.state_dir.join("identity.toml"))?;
+    let session = PadDeskSession::Usb(UsbSession::new(stream, UsbRole::Client, LinkType::Usb2));
+    let hello = ClientOffer {
+        device_name: config.device_name,
+        platform: config.platform,
+        mode: config.mode,
+        pin: None,
+        auto: false,
+    };
+    time::timeout(
+        Duration::from_secs(60),
+        Client::start_session(
+            session,
+            None,
+            &identity,
+            hello,
+            || async {
+                bail!("the physical USB link does not use a LAN pairing PIN");
+            },
+            epoch,
+        ),
+    )
+    .await
+    .context("USB negotiation timed out")?
+}
+
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub async fn listen_android_usb_abstract(name: &str, config: UsbClientConfig) -> Result<Client> {
+    let listener = paddesk_transport::usb_session::bind_usb_abstract(name)?;
+    let (stream, _) = listener.accept().await?;
+    serve_usb_tunnel(stream, config).await
 }
 
 pub async fn discover() -> Result<QuicAddress> {
@@ -119,7 +171,43 @@ pub struct Client {
     input: mpsc::Sender<Input>,
     stats: Arc<Mutex<Stats>>,
     stop: watch::Sender<bool>,
-    session: Arc<TransportSession>,
+    session: Arc<PadDeskSession>,
+}
+
+/// Disconnect with a boolean reclaim flag or an explicit protocol policy.
+pub struct DisconnectPolicy(ReclaimPolicy);
+
+impl From<bool> for DisconnectPolicy {
+    fn from(reclaim_now: bool) -> Self {
+        Self(if reclaim_now {
+            ReclaimPolicy::ReclaimNow
+        } else {
+            ReclaimPolicy::GracePeriod
+        })
+    }
+}
+
+impl From<ReclaimPolicy> for DisconnectPolicy {
+    fn from(policy: ReclaimPolicy) -> Self {
+        Self(policy)
+    }
+}
+
+pub struct DecodedInputFrame {
+    pub frame_id: u32,
+    pub capture_ts_us: u32,
+    pub codec: CodecId,
+    pub is_keyframe: bool,
+    pub is_static_sharp: bool,
+    pub annex_b: bytes::Bytes,
+}
+
+struct ClientOffer {
+    device_name: String,
+    platform: Platform,
+    mode: DisplayConfigReq,
+    pin: Option<String>,
+    auto: bool,
 }
 
 pub struct VideoFrame {
@@ -159,7 +247,7 @@ impl FrameSlot {
 
 struct ReceiverGuard {
     frames: Arc<FrameSlot>,
-    session: Arc<TransportSession>,
+    session: Arc<PadDeskSession>,
 }
 
 impl Drop for ReceiverGuard {
@@ -200,10 +288,37 @@ impl Client {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         };
         let transport = QuicTransport::client(SocketAddr::new(ip, 0), identity.clone(), trust)?;
-        let session = transport.connect(config.address).await?;
+        let session = transport.connect(config.address).await?.into();
+        let offer = ClientOffer {
+            device_name: config.device_name,
+            platform: config.platform,
+            mode: config.mode,
+            pin: config.pin,
+            auto: config.trust_loopback && config.address.addr.ip().is_loopback(),
+        };
+        Self::start_session(
+            session,
+            Some(transport),
+            &identity,
+            offer,
+            request_pin,
+            epoch,
+        )
+        .await
+    }
+
+    async fn start_session<F: Future<Output = Result<String>>>(
+        session: PadDeskSession,
+        transport: Option<QuicTransport>,
+        identity: &Identity,
+        config: ClientOffer,
+        request_pin: impl FnOnce() -> F,
+        epoch: Instant,
+    ) -> Result<Self> {
         let sender = session.sender();
-        let auto = config.trust_loopback && config.address.addr.ip().is_loopback();
-        let flags = if session.is_trusted() {
+        let lan = session.lan();
+        let auto = config.auto;
+        let flags = if lan.is_some_and(|session| session.is_trusted()) {
             HELLO_PEER_PINNED
         } else {
             0
@@ -218,13 +333,14 @@ impl Client {
             max_refresh_hz: config.mode.refresh_hz,
             dpi: 96,
             decoders: vec![CodecCap::Hevc8Bit, CodecCap::H264],
-            link_hint: LinkType::Lan,
+            link_hint: session.link(),
         };
         sender
             .send_control(&ControlMessage::ClientHello(hello), flags)
             .await?;
         let server = next_control(&session).await?;
         let dry_run_input = server.header.flags & SERVER_DRY_RUN_INPUT != 0;
+        let server_usb3 = server.header.flags & paddesk_transport::usb_session::SERVER_USB3 != 0;
         let ControlMessage::ServerHello(server) = server.decode()? else {
             bail!("expected ServerHello")
         };
@@ -232,29 +348,36 @@ impl Client {
             server.proto_ver == PROTOCOL_VERSION,
             "incompatible host protocol"
         );
-        match server.auth_state {
-            AuthState::Trusted if session.is_trusted() => {}
-            AuthState::Trusted if auto => session.trust_loopback_peer()?,
-            AuthState::Trusted => bail!("host certificate requires pairing"),
-            AuthState::PairRequired => {
-                let challenge = next_control(&session).await?;
-                let ControlMessage::PairChallenge(challenge) = challenge.decode()? else {
-                    bail!("expected PairChallenge")
-                };
-                let pin = match config.pin {
-                    Some(pin) => pin,
-                    None => request_pin().await?,
-                };
-                let proof = session.answer_pairing(&challenge, pin.trim())?;
-                sender
-                    .send_control(&ControlMessage::PairConfirm(proof), 0)
-                    .await?;
-                let reply = next_control(&session).await?;
-                let ControlMessage::PairConfirm(proof) = reply.decode()? else {
-                    bail!("expected PairConfirm")
-                };
-                session.finish_pairing(&challenge, pin.trim(), &proof)?;
+        if let Some(lan) = lan {
+            match server.auth_state {
+                AuthState::Trusted if lan.is_trusted() => {}
+                AuthState::Trusted if auto => lan.trust_loopback_peer()?,
+                AuthState::Trusted => bail!("host certificate requires pairing"),
+                AuthState::PairRequired => {
+                    let challenge = next_control(&session).await?;
+                    let ControlMessage::PairChallenge(challenge) = challenge.decode()? else {
+                        bail!("expected PairChallenge")
+                    };
+                    let pin = match config.pin {
+                        Some(pin) => pin,
+                        None => request_pin().await?,
+                    };
+                    let proof = lan.answer_pairing(&challenge, pin.trim())?;
+                    sender
+                        .send_control(&ControlMessage::PairConfirm(proof), 0)
+                        .await?;
+                    let reply = next_control(&session).await?;
+                    let ControlMessage::PairConfirm(proof) = reply.decode()? else {
+                        bail!("expected PairConfirm")
+                    };
+                    lan.finish_pairing(&challenge, pin.trim(), &proof)?;
+                }
             }
+        } else {
+            ensure!(
+                server.auth_state == AuthState::Trusted,
+                "USB host rejected the physical session"
+            );
         }
         sender
             .send_control(&ControlMessage::DisplayConfigReq(config.mode), 0)
@@ -270,7 +393,12 @@ impl Client {
         );
         let (input, outgoing) = mpsc::channel(128);
         let (cursor_send, cursor) = watch::channel(CursorSnapshot::default());
-        let (hud_send, hud) = watch::channel(HudStats::new(display.applied_codec, LinkType::Lan));
+        let link = if lan.is_none() && server_usb3 {
+            LinkType::Usb3
+        } else {
+            session.link()
+        };
+        let (hud_send, hud) = watch::channel(HudStats::new(display.applied_codec, link));
         let (stop, mut shutdown) = watch::channel(false);
         let frames = Arc::new(FrameSlot::default());
         let stats = Arc::new(Mutex::new(Stats::default()));
@@ -339,6 +467,41 @@ impl Client {
         }
     }
 
+    pub async fn next_video_frame(&self) -> Option<DecodedInputFrame> {
+        let VideoFrame { frame, .. } = self.next_frame().await?;
+        Some(DecodedInputFrame {
+            frame_id: frame.frame_id,
+            capture_ts_us: frame.capture_ts_us,
+            codec: self.display.applied_codec,
+            is_keyframe: frame.vflags.contains(VideoFlags::IS_KEYFRAME),
+            is_static_sharp: frame.vflags.contains(VideoFlags::IS_STATIC_SHARP),
+            annex_b: frame.annex_b,
+        })
+    }
+
+    pub fn cursor_snapshot(&self) -> CursorSnapshot {
+        self.cursor.borrow().clone()
+    }
+    pub fn hud_stats(&self) -> HudStats {
+        *self.hud.borrow()
+    }
+
+    pub fn send_touch_frame(&self, frame: TouchFrame) -> Result<()> {
+        self.try_send_input(Input::Touch(frame))
+    }
+
+    pub fn send_mouse_event(&self, event: MouseEvent) -> Result<()> {
+        self.try_send_input(Input::Mouse(event))
+    }
+
+    pub fn send_key_event(&self, event: KeyEvent) -> Result<()> {
+        self.try_send_input(Input::Key(event))
+    }
+
+    pub fn request_idr(&self) -> Result<()> {
+        self.try_send_input(Input::RequestIdr(u32::MAX))
+    }
+
     pub fn try_send_input(&self, input: Input) -> Result<()> {
         if let Err(error) = self.input.try_send(input) {
             self.close();
@@ -351,7 +514,8 @@ impl Client {
         self.stats.lock().unwrap().render(decode, present);
     }
 
-    pub async fn disconnect(&self, policy: ReclaimPolicy) -> Result<()> {
+    pub async fn disconnect(&self, policy: impl Into<DisconnectPolicy>) -> Result<()> {
+        let policy = policy.into().0;
         let result = time::timeout(Duration::from_secs(1), async {
             self.session
                 .sender()
@@ -385,7 +549,7 @@ impl Drop for Client {
     }
 }
 
-async fn next_control(session: &TransportSession) -> Result<ReceivedMessage> {
+async fn next_control(session: &PadDeskSession) -> Result<ReceivedMessage> {
     session
         .receiver()
         .recv_control()
@@ -393,7 +557,7 @@ async fn next_control(session: &TransportSession) -> Result<ReceivedMessage> {
         .context("control stream closed")
 }
 
-async fn send_input(session: &TransportSession, mut input: mpsc::Receiver<Input>) -> Result<()> {
+async fn send_input(session: &PadDeskSession, mut input: mpsc::Receiver<Input>) -> Result<()> {
     let sender = session.sender();
     let mut last_pli: Option<Instant> = None;
     while let Some(event) = input.recv().await {
@@ -431,7 +595,7 @@ impl Realtime {
         self.epoch.elapsed().as_micros() as u64
     }
 
-    async fn control(&self, session: &TransportSession) -> Result<()> {
+    async fn control(&self, session: &PadDeskSession) -> Result<()> {
         let sender = session.sender();
         let mut tick = time::interval(Duration::from_millis(200));
         tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -465,7 +629,7 @@ impl Realtime {
         }
     }
 
-    async fn cursor(&self, session: &TransportSession) -> Result<()> {
+    async fn cursor(&self, session: &PadDeskSession) -> Result<()> {
         loop {
             let msg = session
                 .receiver()
@@ -480,8 +644,9 @@ impl Realtime {
         }
     }
 
-    async fn video(&self, session: &TransportSession) -> Result<()> {
+    async fn video(&self, session: &PadDeskSession) -> Result<()> {
         let mut reassembler = VideoReassembler::default();
+        let receiver = session.receiver();
         let sender = session.sender();
         loop {
             let event = if let Some(event) = reassembler.poll(Instant::now()) {
@@ -489,12 +654,13 @@ impl Realtime {
             } else {
                 let deadline = reassembler.next_deadline();
                 tokio::select! {
-                    incoming = session.receiver().recv_datagram() => match incoming {
+                    incoming = receiver.recv_datagram() => match incoming {
                         Ok(Datagram::CursorMove(movement)) => {
                             let mut cursor = self.cursor.lock().unwrap();
                             if cursor.move_to(movement) { self.cursor_send.send_replace(cursor.snapshot()); }
                             None
                         }
+                        Ok(Datagram::UsbVideo(frame)) => Some(VideoEvent::Frame(frame)),
                         Ok(Datagram::VideoShard(shard)) => {
                             let now = Instant::now();
                             match reassembler.push(shard.clone(), now) {
@@ -594,12 +760,12 @@ mod tests {
             trust_loopback: true,
         };
         let host = async {
-            let session = transport.accept().await.unwrap();
+            let session: PadDeskSession = transport.accept().await.unwrap().into();
             assert!(matches!(
                 next_control(&session).await.unwrap().decode().unwrap(),
                 ControlMessage::ClientHello(_)
             ));
-            session.trust_loopback_peer().unwrap();
+            session.lan().unwrap().trust_loopback_peer().unwrap();
             let sender = session.sender();
             sender
                 .send_control(
@@ -641,7 +807,7 @@ mod tests {
                 .to_vec();
             damaged[17..21].fill(0xff);
             sender
-                .send_video_frame(vec![damaged.into()])
+                .send_lan_video(vec![damaged.into()])
                 .unwrap()
                 .wait()
                 .await
@@ -654,7 +820,7 @@ mod tests {
             let idr = packetizer
                 .packetize(1, 1, VideoFlags::IS_KEYFRAME, &[0, 0, 1, 0x65], 0.0)
                 .unwrap();
-            sender.send_video_frame(idr).unwrap().wait().await.unwrap();
+            sender.send_lan_video(idr).unwrap().wait().await.unwrap();
             loop {
                 let frame = session.receiver().recv_input().await.unwrap().unwrap();
                 if matches!(frame.decode().unwrap(), ControlMessage::KeyEvent(_)) {
@@ -689,6 +855,179 @@ mod tests {
             assert!(client.next_frame().await.is_none());
         };
         tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(host, client);
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn usb_tunnel_reuses_handshake_video_cursor_input_and_control() {
+        let scratch = tempfile::tempdir().unwrap();
+        let (host_stream, client_stream) = tokio::io::duplex(256);
+        let session =
+            PadDeskSession::Usb(UsbSession::new(host_stream, UsbRole::Host, LinkType::Usb3));
+        let movement = CursorMove {
+            seq: 12,
+            shape_id_low32: 7,
+            x_norm: 123,
+            y_norm: 456,
+            visible: 1,
+            flags: 0,
+        };
+        let host = async {
+            assert!(matches!(
+                next_control(&session).await.unwrap().decode().unwrap(),
+                ControlMessage::ClientHello(hello) if hello.platform == Platform::Android
+            ));
+            let tx = session.sender();
+            tx.send_control(
+                &ControlMessage::ServerHello(ServerHello {
+                    proto_ver: PROTOCOL_VERSION,
+                    host_id: [6; 16],
+                    host_name: "USB test host".into(),
+                    auth_state: AuthState::Trusted,
+                    encoders: vec![CodecCap::H264],
+                    vdd_available: false,
+                }),
+                paddesk_transport::usb_session::SERVER_USB3,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                next_control(&session).await.unwrap().decode().unwrap(),
+                ControlMessage::DisplayConfigReq(mode) if mode.width == 640
+            ));
+            tx.send_control(
+                &ControlMessage::DisplayConfigAck(DisplayConfigAck {
+                    ok: true,
+                    applied_w: 640,
+                    applied_h: 400,
+                    applied_hz: 60,
+                    applied_codec: CodecId::H264,
+                    color_range: ColorRange::Limited,
+                    error_msg: None,
+                }),
+                0,
+            )
+            .await
+            .unwrap();
+            let mut annex_b = vec![0x55; 250_000];
+            annex_b[..4].copy_from_slice(&[0, 0, 1, 0x65]);
+            let submission = tx
+                .send_usb_video(
+                    UsbVideoHeader {
+                        frame_id: 17,
+                        capture_ts_us: 123,
+                        vflags: VideoFlags::IS_KEYFRAME | VideoFlags::IS_STATIC_SHARP,
+                        reserved: 0,
+                    },
+                    annex_b.into(),
+                )
+                .unwrap();
+            let compressed = lz4_flex::block::compress(&[255; 4]);
+            tx.send_cursor(
+                &ControlMessage::CursorShapeUpdate(CursorShapeUpdate {
+                    shape_id: 7,
+                    width: 1,
+                    height: 1,
+                    hotspot_x: 0,
+                    hotspot_y: 0,
+                    pixel_fmt: 0,
+                    pixel_bytes: &compressed,
+                }),
+                0,
+            )
+            .await
+            .unwrap();
+            tx.send_cursor_move(movement).unwrap();
+            let input = session.receiver().recv_input().await.unwrap().unwrap();
+            assert!(
+                matches!(input.decode().unwrap(), ControlMessage::KeyEvent(event) if event.scancode == 30)
+            );
+            submission.wait().await.unwrap();
+            let (mut ping_seen, mut telemetry_seen) = (false, false);
+            loop {
+                match next_control(&session).await.unwrap().decode().unwrap() {
+                    ControlMessage::Ping(ping) => {
+                        ping_seen = true;
+                        tx.send_control(
+                            &ControlMessage::Pong(Pong {
+                                seq: ping.seq,
+                                client_tx_us: ping.client_tx_us,
+                                host_rx_us: ping.client_tx_us + 15,
+                                host_tx_us: ping.client_tx_us + 16,
+                            }),
+                            0,
+                        )
+                        .await
+                        .unwrap();
+                    }
+                    ControlMessage::TelemetryReport(report) => {
+                        telemetry_seen = true;
+                        assert_eq!(report.fec_recovered, 0);
+                    }
+                    ControlMessage::SessionControl(SessionControl { action }) => {
+                        assert_eq!(action, SessionAction::Disconnect(ReclaimPolicy::ReclaimNow));
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(ping_seen && telemetry_seen);
+            session.close();
+        };
+        let client = async {
+            let client = serve_usb_tunnel(
+                client_stream,
+                UsbClientConfig {
+                    state_dir: scratch.path().to_path_buf(),
+                    device_name: "Android test client".into(),
+                    platform: Platform::Android,
+                    mode: DisplayConfigReq {
+                        width: 640,
+                        height: 400,
+                        refresh_hz: 60,
+                        orientation: 0,
+                        codec: CodecId::H264,
+                        quality_preset: QualityPreset::SharpOffice,
+                        target_bitrate_kbps: 4000,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let mut cursor = client.cursor.clone();
+            cursor
+                .wait_for(|state| state.shape.is_some() && state.movement == Some(movement))
+                .await
+                .unwrap();
+            client
+                .send_key_event(KeyEvent {
+                    seq: 1,
+                    scancode: 30,
+                    flags: KeyEvent::DOWN,
+                    reserved: 0,
+                    modifiers: 0,
+                })
+                .unwrap();
+            let frame = client.next_video_frame().await.unwrap();
+            assert_eq!(
+                (frame.frame_id, frame.capture_ts_us, frame.codec),
+                (17, 123, CodecId::H264)
+            );
+            assert!(frame.is_keyframe && frame.is_static_sharp);
+            assert_eq!(frame.annex_b.len(), 250_000);
+            assert_eq!(&frame.annex_b[..4], &[0, 0, 1, 0x65]);
+            assert!(frame.annex_b[4..].iter().all(|&byte| byte == 0x55));
+            let mut hud = client.hud.clone();
+            hud.wait_for(|stats| stats.clock_offset_us.is_some())
+                .await
+                .unwrap();
+            assert_eq!(client.hud_stats().link, LinkType::Usb3);
+            assert_eq!(client.hud_stats().fec_recovered, 0);
+            client.disconnect(true).await.unwrap();
+        };
+        time::timeout(Duration::from_secs(5), async {
             tokio::join!(host, client);
         })
         .await

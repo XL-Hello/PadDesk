@@ -6,6 +6,7 @@ license.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 anyhow = "1"
+if-addrs = "0.15"
 clap = { version = "4", features = ["derive"] }
 crossbeam-channel.workspace = true
 lz4_flex = "0.11"

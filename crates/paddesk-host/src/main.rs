@@ -1,37 +1,11 @@
 #[cfg(windows)]
-mod engine;
-#[cfg(windows)]
-mod video;
+use paddesk_host::{start_host, Backend, CodecId, HostConfig, Source};
 
 #[cfg(windows)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum Backend {
-    Vdd,
-    Mirror,
-}
-
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-enum Source {
-    Desktop,
-    Synthetic,
-}
-
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum Codec {
     Hevc,
     H264,
-}
-
-#[cfg(windows)]
-impl From<Codec> for paddesk_protocol::CodecId {
-    fn from(value: Codec) -> Self {
-        match value {
-            Codec::Hevc => Self::Hevc,
-            Codec::H264 => Self::H264,
-        }
-    }
 }
 
 #[cfg(windows)]
@@ -61,13 +35,69 @@ struct Args {
     /// Optional directory for this host's certificate and peer pins.
     #[arg(long)]
     state_dir: Option<std::path::PathBuf>,
+    #[arg(long)]
+    no_lan: bool,
+    #[arg(long)]
+    no_usb: bool,
 }
 
 #[cfg(windows)]
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
 async fn main() -> anyhow::Result<()> {
     use clap::Parser;
-    engine::run(Args::parse()).await
+    use std::io::Write;
+
+    let args = Args::parse();
+    let (pairing, mut pins) = tokio::sync::mpsc::channel(8);
+    let (host, mut events) = start_host(HostConfig {
+        bind: args.bind,
+        enable_lan: !args.no_lan,
+        enable_usb: !args.no_usb,
+        backend: args.backend,
+        source: args.source,
+        codec: match args.codec {
+            Codec::Hevc => CodecId::Hevc,
+            Codec::H264 => CodecId::H264,
+        },
+        width: args.width,
+        height: args.height,
+        hz: args.hz,
+        grace_secs: args.grace_secs,
+        auto_trust: args.auto_trust,
+        dry_run_input: args.dry_run_input,
+        state_dir: args.state_dir,
+        require_pairing_approval: false,
+        pairing_requests: Some(pairing),
+    })
+    .await?;
+    if let Some(port) = host.snapshot().listen_port {
+        println!(
+            "listening {}",
+            std::net::SocketAddr::new(args.bind.ip(), port)
+        );
+        std::io::stdout().flush()?;
+    }
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
+    loop {
+        tokio::select! {
+            result = &mut stop => {
+                let cleanup = host.shutdown().await;
+                result?;
+                return cleanup;
+            }
+            changed = events.changed() => {
+                changed?;
+                if !events.borrow_and_update().running {
+                    return host.shutdown().await;
+                }
+            }
+            Some(request) = pins.recv() => {
+                println!("Pairing PIN for {}: {}", request.device_name.escape_default(), request.pin);
+                std::io::stdout().flush()?;
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
