@@ -41,4 +41,9 @@ class HostRowActionTest {
     @Test fun differentHostSwitches() {
         assertEquals(HostRowAction.Switch, resolveHostRowAction("1123456789abcdef", address, active, null))
     }
+    @Test fun switchKeepsOtherHostDisconnectActionAndTargetCancelAction() {
+        val next = LanTarget("192.168.1.21:47890", "1123456789abcdef")
+        assertEquals(HostRowAction.Disconnect, resolveHostRowAction(hostId, address, active, next))
+        assertEquals(HostRowAction.Cancel, resolveHostRowAction(next.hostId!!, next.address, active, next))
+    }
 }

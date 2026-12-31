@@ -24,7 +24,8 @@ internal fun splitDecoderStart(bytes: ByteArray, hevc: Boolean): DecoderStart? {
         offset += maxOf(1, prefix)
     }
 
-    var hasPicture = false
+    var hasRandomAccessPicture = false
+    val randomAccessTypes = if (hevc) 16..21 else 5..5
     for ((index, start) in starts.withIndex()) {
         val (prefix, nal) = start
         val end = starts.getOrNull(index + 1)?.first ?: bytes.size
@@ -36,11 +37,11 @@ internal fun splitDecoderStart(bytes: ByteArray, hevc: Boolean): DecoderStart? {
                 write(bytes, nal, end - nal)
             }
         } else {
-            hasPicture = hasPicture || type in (if (hevc) 0..31 else 1..5)
+            hasRandomAccessPicture = hasRandomAccessPicture || type in randomAccessTypes
             picture.write(bytes, prefix, end - prefix)
         }
     }
-    if (!hasPicture || parameterSets.size != parameterTypes.count()) return null
+    if (!hasRandomAccessPicture || parameterSets.size != parameterTypes.count()) return null
     val configuration = ByteArrayOutputStream()
     for (type in parameterTypes) parameterSets.getValue(type).writeTo(configuration)
     return DecoderStart(configuration.toByteArray(), picture.toByteArray())

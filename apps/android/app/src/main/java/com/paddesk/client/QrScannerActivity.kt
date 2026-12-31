@@ -21,9 +21,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
@@ -31,7 +31,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -56,39 +55,55 @@ class QrScannerActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableMintSystemBars()
         setContent {
             PadDeskTheme {
-                Scaffold { insets ->
-                    Box(Modifier.fillMaxSize().padding(insets)) {
-                        AndroidView(
-                            factory = { context ->
-                                PreviewView(context).apply {
-                                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                                    startCamera(this)
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                        if (error == null) {
-                            Box(
-                                Modifier.align(Alignment.Center).size(184.dp)
-                                    .border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp)),
+                Scaffold(containerColor = MintTokens.bgCanvas) { insets ->
+                    Column(Modifier.fillMaxSize().padding(insets)) {
+                        RowHeader()
+                        Box(Modifier.weight(1f).fillMaxWidth()) {
+                            AndroidView(
+                                factory = { context ->
+                                    PreviewView(context).apply {
+                                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                                        startCamera(this)
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize(),
                             )
+                            if (error == null) {
+                                Box(
+                                    Modifier.align(Alignment.Center).size(184.dp)
+                                        .border(2.dp, MintTokens.accentFill, MintTokens.panel),
+                                )
+                            }
                         }
                         Column(
-                            Modifier.align(Alignment.TopCenter).padding(12.dp)
-                                .background(Color.Black.copy(alpha = 0.75f), RoundedCornerShape(8.dp)).padding(10.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
+                            Modifier.fillMaxWidth().background(MintTokens.bgRaised).padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            Text("扫描 PadDesk Host 二维码", style = MaterialTheme.typography.titleMedium)
-                            Text(error ?: if (otherCode) "请扫描电脑端 PadDesk Host 显示的配对码。" else "将二维码对准扫描框")
-                        }
-                        Button(onClick = { finish() }, modifier = Modifier.align(Alignment.BottomCenter).padding(12.dp)) {
-                            Text("取消")
+                            Text(
+                                error?.let { "! $it" } ?: if (otherCode) "请扫描电脑端 PadDesk Host 显示的配对码。" else "将配对二维码对准扫描框。",
+                                style = MintTokens.caption,
+                                color = if (error == null) MintTokens.textSecondary else MintTokens.stateError,
+                            )
+                            MintButton("取消", { finish() }, Modifier.align(Alignment.End))
                         }
                     }
                 }
             }
+        }
+    }
+
+    @androidx.compose.runtime.Composable
+    private fun RowHeader() {
+        androidx.compose.foundation.layout.Row(
+            Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            MintEmblem()
+            Text("扫码报到", style = MintTokens.pageTitle)
         }
     }
 

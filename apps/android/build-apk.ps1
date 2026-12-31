@@ -13,7 +13,7 @@ if (-not $env:ANDROID_NDK_HOME) {
 
 Push-Location $repoRoot
 try {
-    cargo ndk -t arm64-v8a --platform 31 -o apps/android/app/src/main/jniLibs build --release -p paddesk-client-ffi
+    cargo ndk -t arm64-v8a --platform 31 -o apps/android/app/src/main/jniLibs build --locked --release -p paddesk-client-ffi
     if ($LASTEXITCODE -ne 0) { throw "cargo ndk failed ($LASTEXITCODE)." }
 
     $library = 'apps/android/app/src/main/jniLibs/arm64-v8a/libpad_desk_client.so'
@@ -39,7 +39,8 @@ try {
     $zipalign = Join-Path $env:ANDROID_HOME 'build-tools/36.0.0/zipalign.exe'
     & $zipalign -c -P 16 4 $apk.FullName
     if ($LASTEXITCODE -ne 0) { throw "APK 16 KiB alignment check failed ($LASTEXITCODE)." }
-    Write-Output ('APK {0} ({1:N2} MB)' -f $apk.FullName, ($apk.Length / 1000000))
+    Write-Output 'Verified 16 KiB ELF LOAD and APK native library ZIP alignment.'
+    Write-Output ('APK {0} ({1} bytes)' -f $apk.FullName, $apk.Length)
 } finally {
     Pop-Location
 }

@@ -10,13 +10,13 @@ import kotlin.math.roundToInt
 
 internal class InputMapper(
     private val session: PadDeskSession,
-    private val videoWidth: Int,
-    private val videoHeight: Int,
+    private var videoWidth: Int,
+    private var videoHeight: Int,
     private val touchSlop: Int,
     private val toggleHud: () -> Unit,
     private val onError: (Exception) -> Unit,
 ) {
-    private val direct = DirectTouch(videoWidth, videoHeight)
+    private var direct = DirectTouch(videoWidth, videoHeight)
     private val hardwareKeys = mutableMapOf<Pair<Int, Int>, ScanCode>()
     private val shortcutKeys = mutableSetOf<ScanCode>()
     private val tapOrigins = mutableMapOf<Int, Pair<Float, Float>>()
@@ -40,6 +40,16 @@ internal class InputMapper(
             tapOrigins.clear()
             field = value
         }
+
+    fun updateVideoSize(width: Int, height: Int) {
+        if (width == videoWidth && height == videoHeight) return
+        sendContacts(direct.cancel(), nowUs())
+        maxPointers = 0
+        tapOrigins.clear()
+        videoWidth = width
+        videoHeight = height
+        direct = DirectTouch(width, height)
+    }
 
     fun touch(event: MotionEvent, viewport: VideoViewport): Boolean {
         val action = event.actionMasked

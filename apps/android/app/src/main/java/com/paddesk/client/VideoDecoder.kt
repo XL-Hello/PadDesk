@@ -1,7 +1,6 @@
 package com.paddesk.client
 
 import android.media.MediaCodec
-import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Handler
 import android.os.Looper
@@ -9,6 +8,7 @@ import android.util.Log
 import android.view.Surface
 import com.paddesk.client.ffi.FfiDisplayAck
 import com.paddesk.client.ffi.FfiException
+import com.paddesk.client.ffi.FfiVideoFrame
 import com.paddesk.client.ffi.PadDeskSession
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executor
@@ -20,16 +20,13 @@ private class OutputStalled : IllegalStateException("硬件解码器输出超时
 
 internal class VideoDecoder(
     private val session: PadDeskSession,
-    private val display: FfiDisplayAck,
     private val surface: Surface,
     executor: Executor,
+    private val onDisplay: (FfiDisplayAck) -> Unit,
     private val onError: (Exception) -> Unit,
 ) {
     private val active = AtomicBoolean(true)
     private val main = Handler(Looper.getMainLooper())
-    private val width = display.width.toInt()
-    private val height = display.height.toInt()
-    private val mime = if (display.isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
     private val released = CompletableFuture<Unit>()
 
     init {
@@ -37,7 +34,6 @@ internal class VideoDecoder(
             try {
                 if (active.get()) decode()
             } finally {
-                surface.release()
                 released.complete(Unit)
             }
         }
@@ -47,26 +43,48 @@ internal class VideoDecoder(
         active.set(false)
     }
 
-    fun afterSurfaceReleased(release: () -> Unit) {
-        released.thenRunAsync(release)
+    fun awaitCodecRelease() {
+        released.join()
+    }
+
+    private fun voteFrameRate(display: FfiDisplayAck) {
+        runCatching {
+            surface.setFrameRate(display.refreshHz.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+        }.onFailure { Log.w("PadDesk", "Surface frame-rate vote failed", it) }
     }
 
     private fun decode() {
         try {
             var failuresWithoutOutput = 0
+            var display = session.currentDisplay()
+            var firstFrame: FfiVideoFrame? = null
+            var visibleGeneration: ULong? = null
             while (active.get()) {
-                val codec = openHardwareDecoder() ?: return
+                val latest = session.currentDisplay()
+                if (latest.generation != display.generation) {
+                    display = latest
+                    failuresWithoutOutput = 0
+                }
+                voteFrameRate(display)
+                val codec = openHardwareDecoder(display) ?: return
                 try {
-                    feed(codec) { failuresWithoutOutput = 0 }
+                    firstFrame = feed(codec, display, firstFrame) {
+                        failuresWithoutOutput = 0
+                        if (visibleGeneration != display.generation) {
+                            val applied = display
+                            visibleGeneration = applied.generation
+                            main.post { if (active.get()) onDisplay(applied) }
+                        }
+                    }
                 } catch (error: Exception) {
                     if (!active.get()) return
                     if (error !is MediaCodec.CodecException && error !is OutputStalled) throw error
                     Log.w("PadDesk", "Resetting decoder", error)
+                    firstFrame = null
                     if (++failuresWithoutOutput >= 3) throw error
                 } finally {
                     runCatching { codec.release() }.onFailure { Log.w("PadDesk", "Codec release failed", it) }
                 }
-                // The new codec starts empty. feed() requests an IDR before using it.
             }
         } catch (error: Exception) {
             if (error !is FfiException.SessionClosed) Log.w("PadDesk", "Video stream ended", error)
@@ -74,11 +92,12 @@ internal class VideoDecoder(
         }
     }
 
-    private fun openHardwareDecoder(): MediaCodec? {
-        val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
-            !info.isEncoder && info.isHardwareAccelerated && !info.isAlias &&
-                info.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
-                info.getCapabilitiesForType(mime).videoCapabilities?.isSizeSupported(width, height) == true
+    private fun openHardwareDecoder(display: FfiDisplayAck): MediaCodec? {
+        val width = display.width.toInt()
+        val height = display.height.toInt()
+        val mime = if (display.isHevc) VideoCodec.HEVC.mime else VideoCodec.AVC.mime
+        val candidates = hardwareDecoders().filter { info ->
+            info.supports(mime) && info.getCapabilitiesForType(mime).videoCapabilities?.isSizeSupported(width, height) == true
         }
         var lastError: Exception? = null
         for (candidate in candidates) {
@@ -118,10 +137,17 @@ internal class VideoDecoder(
                 }
             }
         }
-        throw IllegalStateException("无法启动 ${if (display.isHevc) "HEVC" else "H.264"} 硬件解码（${width}×$height）", lastError)
+        throw IllegalStateException("无法启动 ${if (display.isHevc) "HEVC" else "H.264"} 硬件解码（$width × $height）", lastError)
     }
 
-    private fun feed(codec: MediaCodec, onOutput: () -> Unit) {
+    // A frame from a newer generation is handed straight to the replacement
+    // codec so its first keyframe survives the codec swap.
+    private fun feed(
+        codec: MediaCodec,
+        display: FfiDisplayAck,
+        firstFrame: FfiVideoFrame?,
+        onOutput: () -> Unit,
+    ): FfiVideoFrame? {
         val info = MediaCodec.BufferInfo()
         val queued = linkedSetOf<Long>()
         val rendered = linkedMapOf<Long, Long>()
@@ -129,6 +155,7 @@ internal class VideoDecoder(
         var previousId: UInt? = null
         var lastIdrRequestNs = 0L
         var previousPts = 0L
+        var pending = firstFrame
         var configured = false
         var initialFrame: Pair<UInt, ByteArray>? = null
 
@@ -182,7 +209,7 @@ internal class VideoDecoder(
 
         while (active.get()) {
             drain(0)
-            if (!active.get()) return
+            if (!active.get()) return null
             val now = System.nanoTime()
             if (queued.firstOrNull()?.let { now / 1000 - it >= OUTPUT_STALL_US } == true) {
                 throw OutputStalled()
@@ -202,21 +229,25 @@ internal class VideoDecoder(
                 initialFrame = null
                 first
             } else {
-                if (previousId == null && (lastIdrRequestNs == 0L || now - lastIdrRequestNs >= 500_000_000)) {
+                if (pending == null && previousId == null && (lastIdrRequestNs == 0L || now - lastIdrRequestNs >= 500_000_000)) {
                     session.requestIdr()
                     lastIdrRequestNs = now
                 }
-                val frame = session.nextVideoFrame(if (queued.isEmpty()) 10u else 0u)
-                if (!active.get()) return
+                val frame = pending ?: session.nextVideoFrame(if (queued.isEmpty()) 10u else 0u)
+                pending = null
+                if (!active.get()) return null
                 if (frame == null) {
                     if (queued.isNotEmpty()) drain(1000)
                     continue
                 }
+                if (frame.displayGeneration > display.generation) return frame
+                if (frame.displayGeneration < display.generation || frame.isHevc != display.isHevc) continue
                 if (!frame.isKeyframe && frame.frameId != previousId?.plus(1u)) {
                     previousId = null
                     continue
                 }
                 if (!configured) {
+                    if (!frame.isKeyframe) continue
                     val start = splitDecoderStart(frame.annexB, display.isHevc) ?: continue
                     submit(start.configuration, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
                     configured = true
@@ -231,6 +262,7 @@ internal class VideoDecoder(
             previousPts = pts
             previousId = frameId
         }
+        return null
     }
 
     private fun elapsedUs(startNs: Long, endNs: Long) =

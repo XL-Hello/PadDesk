@@ -18,6 +18,7 @@ class AnnexBTest {
         assertArrayEquals(long + vps + long + sps + long + pps, result.configuration)
         assertArrayEquals(picture, result.frame)
         assertNull(splitDecoderStart(short + vps + long + sps + picture, true))
+        assertNull(splitDecoderStart(short + vps + long + sps + short + pps + short + byteArrayOf(2, 1, 40), true))
     }
 
     @Test
@@ -30,5 +31,6 @@ class AnnexBTest {
         assertArrayEquals(long + sps + long + pps, result.configuration)
         assertArrayEquals(aud + picture, result.frame)
         assertNull(splitDecoderStart(short + sps + long + pps, false))
+        assertNull(splitDecoderStart(short + sps + long + pps + short + byteArrayOf(0x41, 40), false))
     }
 }
