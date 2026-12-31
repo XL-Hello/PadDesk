@@ -4,6 +4,7 @@ members = [
     "crates/paddesk-display",
     "crates/paddesk-capture",
     "crates/paddesk-codec",
+    "crates/paddesk-transport",
 ]
 resolver = "2"
 

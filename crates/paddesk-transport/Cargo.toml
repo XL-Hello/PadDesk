@@ -1,0 +1,28 @@
+[package]
+name = "paddesk-transport"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+hex = "0.4"
+mdns-sd = "0.18"
+paddesk-protocol = { path = "../paddesk-protocol" }
+postcard.workspace = true
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
+reed-solomon-simd.workspace = true
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+serde.workspace = true
+serde_json = "1"
+tempfile = "3"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true
