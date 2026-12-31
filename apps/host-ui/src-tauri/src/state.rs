@@ -43,13 +43,7 @@ impl Default for Settings {
             backend: DisplayBackend::Vdd,
             enable_lan: config.enable_lan,
             enable_usb: config.enable_usb,
-            preset: DisplayPreset {
-                width: config.width,
-                height: config.height,
-                hz: config.hz,
-                codec: config.codec,
-            }
-            .into(),
+            preset: DisplayPreset::from(&config).into(),
         }
     }
 }

@@ -16,18 +16,24 @@ use std::{
     time::Duration,
 };
 
-use paddesk_client_core::{Client, ClientConfig};
-use paddesk_protocol::{
-    KeyEvent, LinkType, MouseEvent, Platform, TouchFrame, TouchPoint, MAX_TOUCH_CONTACTS,
+use paddesk_client_core::{
+    start_standby, Client, ClientCapabilities, ClientConfig, ClientStandbyConfig,
 };
-use paddesk_transport::{discovery::QUIC_PORT, identity::DiscoveryId, quic::QuicAddress};
+use paddesk_protocol::{
+    CodecId, KeyEvent, LinkType, MouseEvent, Platform, TouchFrame, TouchPoint, MAX_TOUCH_CONTACTS,
+};
+use paddesk_transport::{
+    discovery::{CLIENT_QUIC_PORT, QUIC_PORT},
+    identity::{DeviceId, DiscoveryId, TrustStore},
+    quic::QuicAddress,
+};
 use tokio::{runtime::Runtime, sync::oneshot, time};
 
 use cancellable_operation::CancellableOperation;
 
 pub use records::{
-    FfiCursorSnapshot, FfiDiscoveredHost, FfiDisplayAck, FfiDisplayReq, FfiHudStats,
-    FfiSessionInfo, FfiTouchPoint, FfiVideoFrame,
+    FfiClientCapabilities, FfiCursorSnapshot, FfiDiscoveredHost, FfiDisplayAck, FfiDisplayReq,
+    FfiHudStats, FfiSessionInfo, FfiTouchPoint, FfiTrustedHost, FfiVideoFrame,
 };
 
 uniffi::setup_scaffolding!();
@@ -37,6 +43,11 @@ pub trait PairingPinProvider: Send + Sync {
     /// Return None when dismissing the PIN prompt. The caller should dismiss the prompt
     /// when the connection attempt ends, including on cancellation or timeout.
     fn request_pin(&self, host_name: String) -> Option<String>;
+}
+
+#[uniffi::export(callback_interface)]
+pub trait HostApprovalProvider: Send + Sync {
+    fn approve_host(&self, host_name: String, verification_code: String) -> bool;
 }
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -59,6 +70,10 @@ pub enum FfiError {
     LanConnectInProgress,
     #[error("LAN connection cancelled")]
     Cancelled,
+    #[error("a standby listener is already active")]
+    StandbyInProgress,
+    #[error("standby cancelled")]
+    StandbyCancelled,
 }
 
 impl FfiError {
@@ -81,6 +96,7 @@ pub struct PadDeskClient {
     state_dir: PathBuf,
     runtime: Arc<Runtime>,
     lan: CancellableOperation,
+    standby: CancellableOperation,
     #[cfg(any(target_os = "android", target_os = "linux", test))]
     usb: CancellableOperation,
 }
@@ -106,6 +122,7 @@ impl PadDeskClient {
             state_dir,
             runtime: Arc::new(runtime),
             lan: CancellableOperation::default(),
+            standby: CancellableOperation::default(),
             #[cfg(any(target_os = "android", target_os = "linux", test))]
             usb: CancellableOperation::default(),
         }))
@@ -131,53 +148,100 @@ impl PadDeskClient {
         pin_provider: Option<Box<dyn PairingPinProvider>>,
         req: FfiDisplayReq,
     ) -> Result<Arc<PadDeskSession>, FfiError> {
-        let config = ClientConfig {
-            address: QuicAddress {
-                addr: parse_address(&address)?,
-                expected_id: expected_host_id_hex
-                    .as_deref()
-                    .map(parse_host_id)
-                    .transpose()?,
-            },
-            platform: Platform::Android,
-            mode: req.mode(),
-            device_name: req.device_name,
+        self.connect_lan_inner(address, expected_host_id_hex, pin, pin_provider, req, None)
+    }
+
+    /// QR/manual check-in with the measured display and decoder capabilities.
+    pub fn connect_lan_with_capabilities(
+        &self,
+        address: String,
+        expected_host_id_hex: Option<String>,
+        pin: Option<String>,
+        pin_provider: Option<Box<dyn PairingPinProvider>>,
+        mut req: FfiDisplayReq,
+        caps: FfiClientCapabilities,
+    ) -> Result<Arc<PadDeskSession>, FfiError> {
+        let capabilities = parse_capabilities(&caps)?;
+        req.device_name = caps.device_name;
+        self.connect_lan_inner(
+            address,
+            expected_host_id_hex,
             pin,
-            trust_loopback: false,
-        };
-        let client = self.runtime.block_on(self.lan.wait(
-            FfiError::LanConnectInProgress,
-            FfiError::Cancelled,
-            async {
-                Client::connect_with_pin_provider(
-                    &self.state_dir,
-                    config,
-                    move |host_name| async move {
-                        let missing_pin = || std::io::Error::other("pairing PIN was not provided");
-                        let provider = pin_provider.ok_or_else(missing_pin)?;
-                        let (reply, pin) = oneshot::channel();
-                        // The foreign callback can block. Keep it outside the runtime so neither
-                        // cancelling the attempt nor dropping the runtime waits for the UI.
-                        thread::Builder::new()
-                            .name("paddesk-pairing-pin".into())
-                            .spawn(move || {
-                                let _ = reply.send(provider.request_pin(host_name));
-                            })?;
-                        Ok(pin.await?.ok_or_else(missing_pin)?)
-                    },
-                )
-                .await
-                .map_err(|error| {
-                    FfiError::operation(format_args!("LAN connection failed: {error:#}"))
-                })
-            },
-        ))?;
-        Ok(self.session(client))
+            pin_provider,
+            req,
+            Some(capabilities),
+        )
     }
 
     /// Cancels the active LAN attempt from another thread. Safe to call while idle.
     pub fn cancel_lan_connect(&self) {
         self.lan.cancel();
+    }
+
+    /// Run on a background thread. The first negotiated LAN or USB connection wins.
+    pub fn start_standby(
+        &self,
+        listen_port: u16,
+        caps: FfiClientCapabilities,
+        approval: Box<dyn HostApprovalProvider>,
+    ) -> Result<Arc<PadDeskSession>, FfiError> {
+        let capabilities = parse_capabilities(&caps)?;
+        let config = ClientStandbyConfig {
+            state_dir: self.state_dir.clone(),
+            device_name: caps.device_name,
+            platform: Platform::Android,
+            capabilities,
+            listen_port: if listen_port == 0 {
+                CLIENT_QUIC_PORT
+            } else {
+                listen_port
+            },
+        };
+        let approval: Arc<dyn HostApprovalProvider> = Arc::from(approval);
+        let client = self.runtime.block_on(self.standby.wait(
+            FfiError::StandbyInProgress,
+            FfiError::StandbyCancelled,
+            async {
+                start_standby(config, move |host_name, verification_code| {
+                    let approval = approval.clone();
+                    async move {
+                        let (reply, result) = oneshot::channel();
+                        thread::Builder::new()
+                            .name("paddesk-host-approval".into())
+                            .spawn(move || {
+                                let _ =
+                                    reply.send(approval.approve_host(host_name, verification_code));
+                            })?;
+                        Ok(result.await?)
+                    }
+                })
+                .await
+                .map_err(|error| FfiError::operation(format_args!("standby: {error:#}")))
+            },
+        ))?;
+        Ok(self.session(client))
+    }
+
+    pub fn cancel_standby(&self) {
+        self.standby.cancel();
+    }
+
+    pub fn list_trusted_hosts(&self) -> Result<Vec<FfiTrustedHost>, FfiError> {
+        Ok(self
+            .trust_store()
+            .device_ids()
+            .map_err(FfiError::operation)?
+            .into_iter()
+            .map(|id| FfiTrustedHost {
+                host_id_hex: hex::encode(id),
+            })
+            .collect())
+    }
+
+    pub fn revoke_trusted_host(&self, host_id_hex: String) -> Result<bool, FfiError> {
+        let mut id = DeviceId::default();
+        hex::decode_to_slice(host_id_hex.trim(), &mut id).map_err(FfiError::invalid)?;
+        self.trust_store().revoke(id).map_err(FfiError::operation)
     }
 
     /// Blocks for an Android/Linux abstract socket connection and negotiation.
@@ -227,6 +291,64 @@ impl PadDeskClient {
 }
 
 impl PadDeskClient {
+    fn connect_lan_inner(
+        &self,
+        address: String,
+        expected_host_id_hex: Option<String>,
+        pin: Option<String>,
+        pin_provider: Option<Box<dyn PairingPinProvider>>,
+        req: FfiDisplayReq,
+        capabilities: Option<ClientCapabilities>,
+    ) -> Result<Arc<PadDeskSession>, FfiError> {
+        let config = ClientConfig {
+            address: QuicAddress {
+                addr: parse_address(&address)?,
+                expected_id: expected_host_id_hex
+                    .as_deref()
+                    .map(parse_host_id)
+                    .transpose()?,
+            },
+            platform: Platform::Android,
+            mode: req.mode(),
+            device_name: req.device_name,
+            pin,
+            trust_loopback: false,
+        };
+        let client = self.runtime.block_on(self.lan.wait(
+            FfiError::LanConnectInProgress,
+            FfiError::Cancelled,
+            async {
+                Client::connect_with_capabilities_and_pin_provider(
+                    &self.state_dir,
+                    config,
+                    capabilities,
+                    move |host_name| async move {
+                        let missing_pin = || std::io::Error::other("pairing PIN was not provided");
+                        let provider = pin_provider.ok_or_else(missing_pin)?;
+                        let (reply, pin) = oneshot::channel();
+                        // The foreign callback can block. Keep it outside the runtime so neither
+                        // cancelling the attempt nor dropping the runtime waits for the UI.
+                        thread::Builder::new()
+                            .name("paddesk-pairing-pin".into())
+                            .spawn(move || {
+                                let _ = reply.send(provider.request_pin(host_name));
+                            })?;
+                        Ok(pin.await?.ok_or_else(missing_pin)?)
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    FfiError::operation(format_args!("LAN connection failed: {error:#}"))
+                })
+            },
+        ))?;
+        Ok(self.session(client))
+    }
+
+    fn trust_store(&self) -> TrustStore {
+        TrustStore::new(self.state_dir.join("trusted_devices.toml"))
+    }
+
     fn session(&self, client: Client) -> Arc<PadDeskSession> {
         Arc::new(PadDeskSession {
             client,
@@ -234,6 +356,28 @@ impl PadDeskClient {
             video_read: Mutex::new(()),
         })
     }
+}
+
+fn parse_capabilities(caps: &FfiClientCapabilities) -> Result<ClientCapabilities, FfiError> {
+    let mut supported_codecs = Vec::new();
+    for name in &caps.supported_codecs {
+        let codec = match name.to_ascii_lowercase().as_str() {
+            "hevc" | "h265" => CodecId::Hevc,
+            "h264" | "avc" => CodecId::H264,
+            _ => return Err(FfiError::invalid(format_args!("unknown codec {name}"))),
+        };
+        if !supported_codecs.contains(&codec) {
+            supported_codecs.push(codec);
+        }
+    }
+    let capabilities = ClientCapabilities {
+        max_width: caps.max_width,
+        max_height: caps.max_height,
+        max_refresh_hz: caps.max_refresh_hz,
+        supported_codecs,
+    };
+    capabilities.validate().map_err(FfiError::invalid)?;
+    Ok(capabilities)
 }
 
 fn parse_address(address: &str) -> Result<SocketAddr, FfiError> {
@@ -274,7 +418,15 @@ impl PadDeskSession {
     }
 
     pub fn negotiated_display(&self) -> FfiDisplayAck {
-        (&self.client.display).into()
+        self.current_display()
+    }
+
+    pub fn current_display(&self) -> FfiDisplayAck {
+        let display = self.client.display_config();
+        FfiDisplayAck {
+            generation: display.generation,
+            ..FfiDisplayAck::from(&display.config)
+        }
     }
 
     /// Reads a complete Annex-B frame on a single decoder feeder thread.
@@ -303,7 +455,7 @@ impl PadDeskSession {
         } else {
             pending
         };
-        Ok(frame.map(|frame| FfiVideoFrame::from_core(frame, self.client.display.applied_codec)))
+        Ok(frame.map(FfiVideoFrame::from_core))
     }
 
     /// Pass the last cursor shape applied locally, or 0 before receiving a shape.

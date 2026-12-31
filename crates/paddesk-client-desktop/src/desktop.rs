@@ -81,7 +81,8 @@ pub fn run() -> Result<()> {
             return Err(error);
         }
     };
-    let decoder = WmfHardwareDecoder::new(&client.display)?;
+    let display = client.display.clone();
+    let decoder = WmfHardwareDecoder::new(&display)?;
     let mut session = Session {
         meter: args
             .benchmark
@@ -89,6 +90,8 @@ pub fn run() -> Result<()> {
             .transpose()?,
         client,
         decoder,
+        display,
+        display_generation: 0,
         queued: None,
         last_accepted: None,
         last_presented: None,
@@ -234,6 +237,8 @@ fn exercise_input(client: &Client) -> Result<()> {
 struct Session {
     client: Client,
     decoder: WmfHardwareDecoder,
+    display: paddesk_protocol::DisplayConfigAck,
+    display_generation: u64,
     meter: Option<Meter>,
     queued: Option<VideoFrame>,
     queued_at: Instant,
@@ -265,6 +270,16 @@ impl Session {
     }
 
     fn step(&mut self) -> Result<Option<DecodedFrame>> {
+        let display = self.client.display_config();
+        if display.generation != self.display_generation {
+            self.decoder = WmfHardwareDecoder::new(&display.config)?;
+            self.display = display.config;
+            self.display_generation = display.generation;
+            self.queued = None;
+            self.last_accepted = None;
+            self.last_presented = None;
+            self.waiting_for_idr = true;
+        }
         let result = self.decoder.poll();
         let output = match result {
             Ok(output) => output,
@@ -286,7 +301,9 @@ impl Session {
                 !closed || latest.is_some() || output.is_some(),
                 "host disconnected"
             );
-            if let Some(frame) = latest {
+            if let Some(frame) =
+                latest.filter(|frame| frame.display.generation == self.display_generation)
+            {
                 if self
                     .last_accepted
                     .is_some_and(|previous| frame.frame.frame_id != previous.wrapping_add(1))
@@ -467,7 +484,20 @@ impl Viewer {
         let Some(window) = &self.window else {
             return Ok(false);
         };
+        let previous_generation = self.session.display_generation;
         let output = self.session.step()?;
+        if self.session.display_generation != previous_generation {
+            self.current.take();
+            if let Some(renderer) = self.renderer.take() {
+                renderer.release_swap_chain()?;
+            }
+            self.renderer = Some(Renderer::new(
+                window,
+                self.session.decoder.graphics(),
+                &self.session.display,
+                self.hud,
+            )?);
+        }
         let new_frame = output.is_some();
         if new_frame {
             self.current = output;
@@ -582,7 +612,7 @@ impl ApplicationHandler for Viewer {
             return;
         }
         let result = (|| {
-            let display = &self.session.client.display;
+            let display = &self.session.display;
             let attributes = Window::default_attributes()
                 .with_title("PadDesk")
                 .with_drag_and_drop(false)

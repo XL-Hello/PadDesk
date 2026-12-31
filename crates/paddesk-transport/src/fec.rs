@@ -140,7 +140,7 @@ fn encode_shard(header: VideoShardHeader, payload: &[u8]) -> Result<Bytes, FecEr
     Ok(datagram.freeze())
 }
 
-pub(crate) fn validate_shard(datagram: &[u8]) -> Result<VideoShardHeader, FecError> {
+pub fn validate_shard(datagram: &[u8]) -> Result<VideoShardHeader, FecError> {
     if datagram.first() != Some(&VIDEO_TAG) || datagram.len() > MAX_DATAGRAM_BYTES {
         return Err(FecError::InvalidShard);
     }

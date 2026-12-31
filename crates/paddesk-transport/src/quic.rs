@@ -113,6 +113,23 @@ impl QuicTransport {
         identity: Arc<Identity>,
         trust: TrustStore,
     ) -> Result<Self, TransportError> {
+        Self::listen_as(bind, identity, trust, Role::Host)
+    }
+
+    pub fn listen_standby(
+        bind: SocketAddr,
+        identity: Arc<Identity>,
+        trust: TrustStore,
+    ) -> Result<Self, TransportError> {
+        Self::listen_as(bind, identity, trust, Role::Client)
+    }
+
+    fn listen_as(
+        bind: SocketAddr,
+        identity: Arc<Identity>,
+        trust: TrustStore,
+        role: Role,
+    ) -> Result<Self, TransportError> {
         let provider = crypto_provider();
         let verifier = Arc::new(TofuVerifier {
             trust: trust.clone(),
@@ -128,7 +145,7 @@ impl QuicTransport {
         tls.send_tls13_tickets = 0;
         let mut server =
             quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-        server.transport_config(transport_config(false));
+        server.transport_config(transport_config(role));
         Ok(Self {
             endpoint: Endpoint::server(server, bind)?,
             identity,
@@ -152,20 +169,43 @@ impl QuicTransport {
         &self,
         incoming: quinn::Incoming,
     ) -> Result<TransportSession, TransportError> {
+        self.accept_as(incoming, Role::Host).await
+    }
+
+    /// Accept a dialing host at a standby display client.
+    pub async fn accept_host(
+        &self,
+        incoming: quinn::Incoming,
+    ) -> Result<TransportSession, TransportError> {
+        self.accept_as(incoming, Role::Client).await
+    }
+
+    async fn accept_as(
+        &self,
+        incoming: quinn::Incoming,
+        role: Role,
+    ) -> Result<TransportSession, TransportError> {
         TransportSession::new(
             incoming.await?,
-            Role::Host,
+            role,
             self.identity.device_id(),
             self.trust.clone(),
         )
     }
-}
 
-impl Transport for QuicTransport {
-    type Address = QuicAddress;
-    type Error = TransportError;
+    /// Dial a standby display client while retaining the application's host role.
+    pub async fn connect_to_client(
+        &self,
+        address: QuicAddress,
+    ) -> Result<TransportSession, TransportError> {
+        self.connect_as(address, Role::Host).await
+    }
 
-    async fn connect(&self, address: QuicAddress) -> Result<TransportSession, TransportError> {
+    async fn connect_as(
+        &self,
+        address: QuicAddress,
+        role: Role,
+    ) -> Result<TransportSession, TransportError> {
         let provider = crypto_provider();
         let verifier = Arc::new(TofuVerifier {
             trust: self.trust.clone(),
@@ -181,17 +221,26 @@ impl Transport for QuicTransport {
         tls.alpn_protocols = vec![ALPN.to_vec()];
         tls.resumption = rustls::client::Resumption::disabled();
         let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
-        config.transport_config(transport_config(true));
+        config.transport_config(transport_config(role));
         let connection = self
             .endpoint
             .connect_with(config, address.addr, SERVER_NAME)?
             .await?;
         TransportSession::new(
             connection,
-            Role::Client,
+            role,
             self.identity.device_id(),
             self.trust.clone(),
         )
+    }
+}
+
+impl Transport for QuicTransport {
+    type Address = QuicAddress;
+    type Error = TransportError;
+
+    async fn connect(&self, address: QuicAddress) -> Result<TransportSession, TransportError> {
+        self.connect_as(address, Role::Client).await
     }
 
     async fn accept(&self) -> Result<TransportSession, TransportError> {
@@ -207,10 +256,10 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-fn transport_config(client: bool) -> Arc<quinn::TransportConfig> {
+fn transport_config(role: Role) -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
     config
-        .max_concurrent_bidi_streams(u32::from(!client).into())
+        .max_concurrent_bidi_streams(u32::from(role == Role::Host).into())
         .max_concurrent_uni_streams(1u32.into())
         .keep_alive_interval(Some(Duration::from_secs(2)))
         .max_idle_timeout(Some(quinn::VarInt::from_u32(8000).into()))
@@ -255,6 +304,7 @@ impl Lane {
                     | PairConfirm
                     | DisplayConfigReq
                     | DisplayConfigAck
+                    | DisplayVideoBoundary
                     | SessionControl
                     | Ping
                     | Pong
@@ -267,9 +317,9 @@ impl Lane {
     }
 }
 
-/// The client initiates the first bidirectional stream (wire stream ID 0).
-/// Each side opens its own first unidirectional stream. Cursor and input are
-/// application channels 1 and 2, with QUIC initiator-specific wire IDs 3 and 2.
+/// The display client initiates the bidirectional Control stream. Each side
+/// opens its own unidirectional stream for cursor or input. The QUIC wire
+/// stream IDs depend on which side established the connection.
 pub struct TransportSession {
     state: Arc<SessionState>,
     sender: TransportSender,
@@ -368,17 +418,52 @@ impl TransportSession {
     }
 
     pub fn start_pairing(&self) -> Result<PendingPin, TransportError> {
+        self.start_challenge(PairMethod::PinCode)
+    }
+
+    pub fn start_host_approval(&self) -> Result<PendingPin, TransportError> {
+        self.start_challenge(PairMethod::HostApprove)
+    }
+
+    fn start_challenge(&self, method: PairMethod) -> Result<PendingPin, TransportError> {
         if self.state.role != Role::Host || self.challenge_started.swap(true, Ordering::AcqRel) {
             return Err(TransportError::PairingRejected);
         }
         let mut nonce = [0; 16];
         identity::random_bytes(&mut nonce)?;
+        let exporter = self.exporter(&nonce)?;
+        let pin = match method {
+            PairMethod::PinCode => identity::random_pin()?,
+            PairMethod::HostApprove => approval_code(&exporter),
+        };
         Ok(PendingPin {
             nonce,
-            pin: identity::random_pin()?,
-            exporter: self.exporter(&nonce)?,
+            method,
+            pin,
+            exporter,
             created: Instant::now(),
         })
+    }
+
+    pub fn host_approval_code(&self, challenge: &PairChallenge) -> Result<String, TransportError> {
+        if self.state.role != Role::Client || challenge.method != PairMethod::HostApprove {
+            return Err(TransportError::PairingRejected);
+        }
+        Ok(approval_code(&self.exporter(&challenge.nonce)?))
+    }
+
+    pub fn approve_host(&self, challenge: &PairChallenge) -> Result<PairConfirm, TransportError> {
+        let code = self.host_approval_code(challenge)?;
+        self.proof(&code, &challenge.nonce, ProofSender::Client)
+    }
+
+    pub fn finish_host_approval(
+        &self,
+        challenge: &PairChallenge,
+        reply: &PairConfirm,
+    ) -> Result<(), TransportError> {
+        let code = self.host_approval_code(challenge)?;
+        self.verify(&code, &challenge.nonce, ProofSender::Host, reply)
     }
 
     /// Client proof for a PIN entered by the local user.
@@ -476,7 +561,13 @@ impl TransportSession {
     }
 }
 
+fn approval_code(exporter: &[u8; 32]) -> String {
+    let value = u64::from_le_bytes(exporter[..8].try_into().unwrap());
+    format!("{:06}", value % 1_000_000)
+}
+
 pub struct PendingPin {
+    method: PairMethod,
     pin: String,
     nonce: [u8; 16],
     exporter: [u8; 32],
@@ -491,7 +582,7 @@ impl PendingPin {
     pub fn message(&self) -> PairChallenge {
         PairChallenge {
             nonce: self.nonce,
-            method: PairMethod::PinCode,
+            method: self.method,
         }
     }
 }

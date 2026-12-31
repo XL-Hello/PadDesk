@@ -2,10 +2,12 @@
 
 //! Async Windows host controller shared by the CLI and GUI.
 
+mod devices;
 mod engine;
 mod video;
 
 use std::{
+    collections::BTreeMap,
     net::{Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{atomic::AtomicU64, Arc, Mutex},
@@ -17,6 +19,7 @@ use paddesk_protocol::ReclaimPolicy;
 pub use paddesk_protocol::{CodecId, LinkType};
 use paddesk_transport::identity::TrustStore;
 pub use paddesk_transport::{adb::UsbAndroidDevice, identity::DeviceId};
+use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot, watch};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -75,26 +78,52 @@ impl Default for HostConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayPreset {
     pub width: u16,
     pub height: u16,
     pub hz: u16,
     pub codec: CodecId,
+    pub target_bitrate_kbps: u32,
+}
+
+pub const DEFAULT_TARGET_BITRATE_KBPS: u32 = 12_000;
+
+impl From<&HostConfig> for DisplayPreset {
+    fn from(config: &HostConfig) -> Self {
+        Self {
+            width: config.width,
+            height: config.height,
+            hz: config.hz,
+            codec: config.codec,
+            target_bitrate_kbps: DEFAULT_TARGET_BITRATE_KBPS,
+        }
+    }
 }
 
 impl DisplayPreset {
     fn validate(self) -> Result<()> {
         ensure!(
-            self.width >= 16
+            (16..=3840).contains(&self.width)
                 && self.width.is_multiple_of(2)
-                && self.height >= 16
+                && (16..=2160).contains(&self.height)
                 && self.height.is_multiple_of(2)
-                && self.hz != 0,
-            "display dimensions must be even and at least 16 pixels, with a positive refresh rate"
+                && self.width >= self.height
+                && (1..=240).contains(&self.hz),
+            "display mode must be landscape, even-sized and within 3840x2160 at 1–240 Hz"
         );
+        validate_bitrate(self.target_bitrate_kbps)?;
         Ok(())
     }
+}
+
+fn validate_bitrate(kbps: u32) -> Result<()> {
+    // WMF's mean bitrate attribute is an unsigned 32-bit value in bits/sec.
+    ensure!(
+        (1..=u32::MAX / 1000).contains(&kbps),
+        "invalid encoder bitrate"
+    );
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -103,6 +132,8 @@ pub struct PairingRequest {
     pub device_id: DeviceId,
     pub device_name: String,
     pub pin: String,
+    /// The tablet approves a host-initiated pairing on its own screen.
+    pub outbound: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +149,24 @@ pub struct ConnectedClient {
     pub rx_fps_x10: u16,
     pub rtt_us: u32,
     pub bitrate_kbps: u32,
+    capabilities: paddesk_client_core::ClientCapabilities,
+    address: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredDevice {
+    pub device_id: String,
+    pub device_name: String,
+    pub link: LinkType,
+    pub address: Option<String>,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub max_refresh_hz: u16,
+    pub supported_codecs: Vec<CodecId>,
+    pub trusted: bool,
+    pub connected: bool,
+    pub status_note: Option<String>,
+    discovered: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -131,6 +180,9 @@ pub struct HostSnapshot {
     pub vdd_probe_error: Option<String>,
     pub connected_client: Option<ConnectedClient>,
     pub usb_devices: Vec<UsbAndroidDevice>,
+    pub discovered_devices: Vec<DiscoveredDevice>,
+    pub available_encoders: Vec<CodecId>,
+    pub device_presets: BTreeMap<String, DisplayPreset>,
     pub pairing_request: Option<PairingRequest>,
     pub trusted_devices: Vec<DeviceId>,
     pub display_preset: DisplayPreset,
@@ -154,13 +206,30 @@ struct Shared {
     approval: Mutex<Option<(u64, oneshot::Sender<bool>)>>,
     next_request: AtomicU64,
     trust: TrustStore,
+    devices: Mutex<devices::Catalog>,
+    preset_path: PathBuf,
+    live: Mutex<Option<mpsc::Sender<LiveCommand>>>,
 }
 
+type CommandReply = oneshot::Sender<std::result::Result<(), String>>;
+
 struct Command {
-    // None is shutdown; Some requests a client disconnect and display policy.
-    policy: Option<ReclaimPolicy>,
-    reply: oneshot::Sender<std::result::Result<(), String>>,
+    action: Action,
+    reply: CommandReply,
 }
+
+enum Action {
+    Shutdown,
+    Disconnect(ReclaimPolicy),
+    Connect(devices::Target, DisplayPreset),
+}
+
+struct LiveCommand {
+    preset: DisplayPreset,
+    reply: CommandReply,
+}
+
+pub use engine::probe_available_codecs;
 
 pub async fn start_host(config: HostConfig) -> Result<(HostController, HostEventRx)> {
     engine::start(config).await
@@ -192,7 +261,7 @@ impl HostController {
     }
 
     pub async fn disconnect_client(&self, reclaim_now: bool) -> Result<()> {
-        self.command(Some(if reclaim_now {
+        self.command(Action::Disconnect(if reclaim_now {
             ReclaimPolicy::ReclaimNow
         } else {
             ReclaimPolicy::GracePeriod
@@ -204,7 +273,32 @@ impl HostController {
         self.disconnect_client(true).await
     }
 
-    /// Update the limits and codec advertised in the next negotiation.
+    pub async fn connect_device(&self, device_key: String, preset: DisplayPreset) -> Result<()> {
+        preset.validate()?;
+        let target = self.state.devices.lock().unwrap().target(&device_key)?;
+        self.command(Action::Connect(target, preset)).await
+    }
+
+    pub async fn apply_live_settings(&self, preset: DisplayPreset) -> Result<()> {
+        preset.validate()?;
+        let send = self.state.live.lock().unwrap().clone().with_context(|| {
+            if self.events.borrow().connected_client.is_some() {
+                "active client does not support live display reconfiguration"
+            } else {
+                "no active display session"
+            }
+        })?;
+        let (reply, result) = oneshot::channel();
+        send.send(LiveCommand { preset, reply })
+            .await
+            .context("display session ended")?;
+        result
+            .await
+            .context("display session ended during reconfiguration")?
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// Update the default for the next host-selected mode.
     pub fn update_display_preset(
         &self,
         width: u16,
@@ -217,6 +311,7 @@ impl HostController {
             height,
             hz,
             codec,
+            target_bitrate_kbps: self.events.borrow().display_preset.target_bitrate_kbps,
         };
         preset.validate()?;
         self.state
@@ -234,7 +329,7 @@ impl HostController {
             let _ = self
                 .commands
                 .send(Command {
-                    policy: None,
+                    action: Action::Shutdown,
                     reply,
                 })
                 .await;
@@ -252,10 +347,10 @@ impl HostController {
         }
     }
 
-    async fn command(&self, policy: Option<ReclaimPolicy>) -> Result<()> {
+    async fn command(&self, action: Action) -> Result<()> {
         let (reply, result) = oneshot::channel();
         self.commands
-            .send(Command { policy, reply })
+            .send(Command { action, reply })
             .await
             .context("host stopped")?;
         result
@@ -272,7 +367,10 @@ impl Shared {
         let mut result = Ok(());
         self.snapshot
             .send_modify(|state| match self.trust.device_ids() {
-                Ok(ids) => state.trusted_devices = ids,
+                Ok(ids) => {
+                    state.trusted_devices = ids;
+                    state.refresh_device_status();
+                }
                 Err(error) => result = Err(error.into()),
             });
         result

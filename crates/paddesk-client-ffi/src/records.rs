@@ -13,6 +13,21 @@ pub struct FfiDiscoveredHost {
 }
 
 #[derive(uniffi::Record)]
+pub struct FfiClientCapabilities {
+    pub device_name: String,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub max_refresh_hz: u16,
+    pub supported_codecs: Vec<String>,
+}
+
+#[derive(uniffi::Record)]
+pub struct FfiTrustedHost {
+    /// Full certificate-derived device ID used when revoking the pin.
+    pub host_id_hex: String,
+}
+
+#[derive(uniffi::Record)]
 pub struct FfiSessionInfo {
     pub host_id_hex: String,
     pub host_name: String,
@@ -55,6 +70,7 @@ pub struct FfiDisplayAck {
     pub refresh_hz: u16,
     pub is_hevc: bool,
     pub full_range_color: bool,
+    pub generation: u64,
 }
 
 impl From<&DisplayConfigAck> for FfiDisplayAck {
@@ -65,6 +81,7 @@ impl From<&DisplayConfigAck> for FfiDisplayAck {
             refresh_hz: ack.applied_hz,
             is_hevc: ack.applied_codec == CodecId::Hevc,
             full_range_color: ack.color_range == ColorRange::Full,
+            generation: 0,
         }
     }
 }
@@ -74,6 +91,7 @@ pub struct FfiVideoFrame {
     pub frame_id: u32,
     pub capture_ts_us: u32,
     pub recv_ts_us: u64,
+    pub display_generation: u64,
     pub is_hevc: bool,
     pub is_keyframe: bool,
     pub is_static_sharp: bool,
@@ -81,13 +99,14 @@ pub struct FfiVideoFrame {
 }
 
 impl FfiVideoFrame {
-    pub(crate) fn from_core(video: VideoFrame, codec: CodecId) -> Self {
+    pub(crate) fn from_core(video: VideoFrame) -> Self {
         let frame = video.frame;
         Self {
             frame_id: frame.frame_id,
             capture_ts_us: frame.capture_ts_us,
             recv_ts_us: video.recv_ts_us,
-            is_hevc: codec == CodecId::Hevc,
+            display_generation: video.display.generation,
+            is_hevc: video.display.config.applied_codec == CodecId::Hevc,
             is_keyframe: frame.vflags.contains(VideoFlags::IS_KEYFRAME),
             is_static_sharp: frame.vflags.contains(VideoFlags::IS_STATIC_SHARP),
             annex_b: frame.annex_b.to_vec(),

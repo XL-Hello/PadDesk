@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod cursor;
+mod standby;
 mod stats;
 
 use std::{
@@ -16,7 +17,7 @@ use anyhow::{bail, ensure, Context, Result};
 use paddesk_protocol::*;
 use paddesk_transport::{
     discovery::{BroadcastBrowser, DiscoveredHost, MdnsBrowser, MdnsEvent, QUIC_PORT},
-    fec::{ReassembledFrame, VideoEvent, VideoReassembler},
+    fec::{validate_shard, ReassembledFrame, VideoEvent, VideoReassembler},
     identity::{discovery_id, DiscoveryId, Identity, TrustStore},
     quic::{QuicAddress, QuicTransport},
     usb_session::{UsbRole, UsbSession},
@@ -28,6 +29,7 @@ use tokio::{
 };
 
 pub use cursor::{CursorCache, CursorShape, CursorSnapshot};
+pub use standby::{start_standby, ClientStandby, ClientStandbyConfig};
 pub use stats::HudStats;
 use stats::Stats;
 
@@ -39,6 +41,46 @@ pub enum Input {
     Mouse(MouseEvent),
     Key(KeyEvent),
     RequestIdr(u32),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientCapabilities {
+    pub max_width: u16,
+    pub max_height: u16,
+    pub max_refresh_hz: u16,
+    pub supported_codecs: Vec<CodecId>,
+}
+
+impl ClientCapabilities {
+    pub fn from_hello(hello: &ClientHello) -> Self {
+        Self {
+            max_width: hello.screen_w,
+            max_height: hello.screen_h,
+            max_refresh_hz: hello.max_refresh_hz,
+            supported_codecs: [CodecId::Hevc, CodecId::H264]
+                .into_iter()
+                .filter(|codec| hello.decoders.contains(&decoder_cap(*codec)))
+                .collect(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.max_width >= 16
+                && self.max_height >= 16
+                && self.max_refresh_hz > 0
+                && !self.supported_codecs.is_empty(),
+            "invalid client display capabilities"
+        );
+        Ok(())
+    }
+}
+
+fn decoder_cap(codec: CodecId) -> CodecCap {
+    match codec {
+        CodecId::Hevc => CodecCap::Hevc8Bit,
+        CodecId::H264 => CodecCap::H264,
+    }
 }
 
 pub struct ClientConfig {
@@ -73,9 +115,11 @@ pub async fn serve_usb_tunnel(
     let hello = ClientOffer {
         device_name: config.device_name,
         platform: config.platform,
-        mode: config.mode,
+        mode: Some(config.mode),
+        capabilities: None,
         pin: None,
         auto: false,
+        approval: None,
     };
     time::timeout(
         NEGOTIATION_TIMEOUT,
@@ -166,7 +210,9 @@ fn unique_address(seen: &mut HashSet<DiscoveryId>, host: &DiscoveredHost) -> Opt
 }
 
 pub struct Client {
+    /// Initial negotiation result, retained for existing callers.
     pub display: DisplayConfigAck,
+    pub display_watch: watch::Receiver<DisplayState>,
     pub host_id: DiscoveryId,
     pub host_name: String,
     pub peer_address: Option<String>,
@@ -200,6 +246,13 @@ impl From<ReclaimPolicy> for DisconnectPolicy {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct DisplayState {
+    pub config: DisplayConfigAck,
+    pub generation: u64,
+    boundary: Option<(u32, Instant)>,
+}
+
 pub struct DecodedInputFrame {
     pub frame_id: u32,
     pub capture_ts_us: u32,
@@ -212,14 +265,17 @@ pub struct DecodedInputFrame {
 struct ClientOffer {
     device_name: String,
     platform: Platform,
-    mode: DisplayConfigReq,
+    mode: Option<DisplayConfigReq>,
+    capabilities: Option<ClientCapabilities>,
     pin: Option<String>,
     auto: bool,
+    approval: Option<standby::Approval>,
 }
 
 pub struct VideoFrame {
     pub frame: ReassembledFrame,
     pub recv_ts_us: u64,
+    pub display: DisplayState,
     pub capture_to_recv_us: Option<u64>,
 }
 
@@ -293,6 +349,19 @@ impl Client {
         config: ClientConfig,
         request_pin: impl FnOnce(String) -> F,
     ) -> Result<Self> {
+        Self::connect_with_capabilities_and_pin_provider(path, config, None, request_pin).await
+    }
+
+    /// Pass measured decoder and display capabilities when they are available.
+    pub async fn connect_with_capabilities_and_pin_provider<F: Future<Output = Result<String>>>(
+        path: &Path,
+        config: ClientConfig,
+        capabilities: Option<ClientCapabilities>,
+        request_pin: impl FnOnce(String) -> F,
+    ) -> Result<Self> {
+        if let Some(caps) = &capabilities {
+            caps.validate()?;
+        }
         let epoch = Instant::now();
         std::fs::create_dir_all(path)?;
         let identity = Arc::new(Identity::load_or_create(path.join("identity.toml"))?);
@@ -321,15 +390,17 @@ impl Client {
         let offer = ClientOffer {
             device_name: config.device_name,
             platform: config.platform,
-            mode: config.mode,
+            mode: Some(config.mode),
+            capabilities,
             pin: config.pin,
             auto: config.trust_loopback && config.address.addr.ip().is_loopback(),
+            approval: None,
         };
         time::timeout(
             NEGOTIATION_TIMEOUT,
             Self::start_session(
                 session.into(),
-                Some(transport),
+                Some(Arc::new(transport)),
                 &identity,
                 offer,
                 request_pin,
@@ -342,7 +413,7 @@ impl Client {
 
     async fn start_session<F: Future<Output = Result<String>>>(
         session: PadDeskSession,
-        transport: Option<QuicTransport>,
+        transport: Option<Arc<QuicTransport>>,
         identity: &Identity,
         config: ClientOffer,
         request_pin: impl FnOnce(String) -> F,
@@ -355,23 +426,44 @@ impl Client {
             HELLO_PEER_PINNED
         } else {
             0
-        } | if auto { HELLO_TRUST_LOOPBACK } else { 0 };
+        } | if auto { HELLO_TRUST_LOOPBACK } else { 0 }
+            | HELLO_LIVE_DISPLAY
+            | if config.mode.is_none() {
+                HELLO_STANDBY
+            } else {
+                0
+            };
+        let caps = config.capabilities.unwrap_or_else(|| {
+            let mode = config.mode.as_ref().expect("legacy display request");
+            ClientCapabilities {
+                max_width: mode.width,
+                max_height: mode.height,
+                max_refresh_hz: mode.refresh_hz,
+                supported_codecs: vec![CodecId::Hevc, CodecId::H264],
+            }
+        });
         let hello = ClientHello {
             proto_ver: PROTOCOL_VERSION,
             device_id: identity.device_id(),
             device_name: config.device_name,
             platform: config.platform,
-            screen_w: config.mode.width,
-            screen_h: config.mode.height,
-            max_refresh_hz: config.mode.refresh_hz,
+            screen_w: caps.max_width,
+            screen_h: caps.max_height,
+            max_refresh_hz: caps.max_refresh_hz,
             dpi: 96,
-            decoders: vec![CodecCap::Hevc8Bit, CodecCap::H264],
+            decoders: caps
+                .supported_codecs
+                .iter()
+                .copied()
+                .map(decoder_cap)
+                .collect(),
             link_hint: session.link(),
         };
         sender
             .send_control(&ControlMessage::ClientHello(hello), flags)
             .await?;
         let server = next_control(&session).await?;
+        let host_selects = server.header.flags & SERVER_SELECTS_DISPLAY != 0;
         let dry_run_input = server.header.flags & SERVER_DRY_RUN_INPUT != 0;
         let server_usb3 = server.header.flags & paddesk_transport::usb_session::SERVER_USB3 != 0;
         let ControlMessage::ServerHello(server) = server.decode()? else {
@@ -395,19 +487,42 @@ impl Client {
                     let ControlMessage::PairChallenge(challenge) = challenge.decode()? else {
                         bail!("expected PairChallenge")
                     };
-                    let pin = match config.pin {
-                        Some(pin) => pin,
-                        None => request_pin(server.host_name.clone()).await?,
-                    };
-                    let proof = lan.answer_pairing(&challenge, pin.trim())?;
-                    sender
-                        .send_control(&ControlMessage::PairConfirm(proof), 0)
-                        .await?;
-                    let reply = next_control(&session).await?;
-                    let ControlMessage::PairConfirm(proof) = reply.decode()? else {
-                        bail!("expected PairConfirm")
-                    };
-                    lan.finish_pairing(&challenge, pin.trim(), &proof)?;
+                    if let Some(approval) = config.approval {
+                        let code = lan.host_approval_code(&challenge)?;
+                        let accepted =
+                            lan.is_trusted() || approval(server.host_name.clone(), code).await?;
+                        let proof = if accepted {
+                            lan.approve_host(&challenge)?
+                        } else {
+                            PairConfirm {
+                                accepted: false,
+                                pin_hmac: [0; 32],
+                            }
+                        };
+                        sender
+                            .send_control(&ControlMessage::PairConfirm(proof), 0)
+                            .await?;
+                        ensure!(accepted, "host was rejected by the client operator");
+                        let reply = next_control(&session).await?;
+                        let ControlMessage::PairConfirm(proof) = reply.decode()? else {
+                            bail!("expected PairConfirm")
+                        };
+                        lan.finish_host_approval(&challenge, &proof)?;
+                    } else {
+                        let pin = match config.pin {
+                            Some(pin) => pin,
+                            None => request_pin(server.host_name.clone()).await?,
+                        };
+                        let proof = lan.answer_pairing(&challenge, pin.trim())?;
+                        sender
+                            .send_control(&ControlMessage::PairConfirm(proof), 0)
+                            .await?;
+                        let reply = next_control(&session).await?;
+                        let ControlMessage::PairConfirm(proof) = reply.decode()? else {
+                            bail!("expected PairConfirm")
+                        };
+                        lan.finish_pairing(&challenge, pin.trim(), &proof)?;
+                    }
                 }
             }
         } else {
@@ -416,9 +531,14 @@ impl Client {
                 "USB host rejected the physical session"
             );
         }
-        sender
-            .send_control(&ControlMessage::DisplayConfigReq(config.mode), 0)
-            .await?;
+        if !host_selects {
+            let mode = config
+                .mode
+                .context("standby requires a host-selected display mode")?;
+            sender
+                .send_control(&ControlMessage::DisplayConfigReq(mode), 0)
+                .await?;
+        }
         let ack = next_control(&session).await?;
         let ControlMessage::DisplayConfigAck(display) = ack.decode()? else {
             bail!("expected DisplayConfigAck")
@@ -428,6 +548,11 @@ impl Client {
             "display rejected: {}",
             display.error_msg.as_deref().unwrap_or("unknown reason")
         );
+        let (display_send, display_watch) = watch::channel(DisplayState {
+            config: display.clone(),
+            generation: 0,
+            boundary: None,
+        });
         let (input, outgoing) = mpsc::channel(128);
         let (cursor_send, cursor) = watch::channel(CursorSnapshot::default());
         let link = if lan.is_none() && server_usb3 {
@@ -446,6 +571,7 @@ impl Client {
             cursor: Mutex::new(CursorCache::default()),
             cursor_send,
             hud: hud_send,
+            display: display_send,
             epoch,
         };
         let session = Arc::new(session);
@@ -470,6 +596,7 @@ impl Client {
         });
         Ok(Self {
             display,
+            display_watch,
             host_id: discovery_id(server.host_id),
             host_name: server.host_name,
             peer_address,
@@ -509,12 +636,16 @@ impl Client {
         }
     }
 
+    pub fn display_config(&self) -> DisplayState {
+        self.display_watch.borrow().clone()
+    }
+
     pub async fn next_video_frame(&self) -> Option<DecodedInputFrame> {
-        let VideoFrame { frame, .. } = self.next_frame().await?;
+        let VideoFrame { frame, display, .. } = self.next_frame().await?;
         Some(DecodedInputFrame {
             frame_id: frame.frame_id,
             capture_ts_us: frame.capture_ts_us,
-            codec: self.display.applied_codec,
+            codec: display.config.applied_codec,
             is_keyframe: frame.vflags.contains(VideoFlags::IS_KEYFRAME),
             is_static_sharp: frame.vflags.contains(VideoFlags::IS_STATIC_SHARP),
             annex_b: frame.annex_b,
@@ -629,6 +760,7 @@ struct Realtime {
     cursor: Mutex<CursorCache>,
     cursor_send: watch::Sender<CursorSnapshot>,
     hud: watch::Sender<HudStats>,
+    display: watch::Sender<DisplayState>,
     epoch: Instant,
 }
 
@@ -644,6 +776,7 @@ impl Realtime {
         let mut seq = 0u32;
         let mut pending = None;
         let mut interval_start = Instant::now();
+        let mut boundary = None;
         loop {
             tokio::select! {
                 _ = tick.tick() => {
@@ -660,11 +793,31 @@ impl Realtime {
                     seq = seq.wrapping_add(1);
                 }
                 msg = next_control(session) => {
-                    if let ControlMessage::Pong(pong) = msg?.decode()? {
-                        if pending.is_some_and(|ping| ping.seq == pong.seq && ping.client_tx_us == pong.client_tx_us) {
+                    match msg?.decode()? {
+                        ControlMessage::Pong(pong) if pending.is_some_and(|ping| {
+                            ping.seq == pong.seq && ping.client_tx_us == pong.client_tx_us
+                        }) => {
                             pending = None;
                             self.stats.lock().unwrap().pong(pong, self.timestamp());
                         }
+                        ControlMessage::DisplayVideoBoundary(timestamp) => boundary = Some(timestamp),
+                        ControlMessage::DisplayConfigAck(config) if config.ok => {
+                            self.frames.pending.lock().unwrap().0 = None;
+                            self.hud.send_modify(|stats| stats.codec = config.applied_codec);
+                            let applied_boundary = boundary.take();
+                            self.display.send_modify(|display| {
+                                display.config = config;
+                                display.generation += 1;
+                                display.boundary = applied_boundary.map(|first| (first, Instant::now()));
+                            });
+                            if let Some(first) = applied_boundary {
+                                sender.send_control(&ControlMessage::DisplayVideoBoundary(first), 0).await?;
+                            }
+                            sender.send_input(&ControlMessage::ForceIdrReq(ForceIdrReq {
+                                last_good_frame_id: u32::MAX,
+                            }), 0).await?;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -690,20 +843,37 @@ impl Realtime {
         let mut reassembler = VideoReassembler::default();
         let receiver = session.receiver();
         let sender = session.sender();
+        let mut display_watch = self.display.subscribe();
+        let mut display = display_watch.borrow_and_update().clone();
+        let mut await_idr = false;
         loop {
             let event = if let Some(event) = reassembler.poll(Instant::now()) {
                 Some(event)
             } else {
                 let deadline = reassembler.next_deadline();
                 tokio::select! {
+                    biased;
+                    _ = display_watch.changed() => {
+                        display = display_watch.borrow_and_update().clone();
+                        reassembler = VideoReassembler::default();
+                        await_idr = true;
+                        continue;
+                    }
                     incoming = receiver.recv_datagram() => match incoming {
                         Ok(Datagram::CursorMove(movement)) => {
                             let mut cursor = self.cursor.lock().unwrap();
                             if cursor.move_to(movement) { self.cursor_send.send_replace(cursor.snapshot()); }
                             None
                         }
-                        Ok(Datagram::UsbVideo(frame)) => Some(VideoEvent::Frame(frame)),
+                        Ok(Datagram::UsbVideo(frame)) if after_boundary(&display, frame.frame_id) => {
+                            Some(VideoEvent::Frame(frame))
+                        }
                         Ok(Datagram::VideoShard(shard)) => {
+                            if display.boundary.is_some_and(|(_, received)| received.elapsed() <= QUIC_CONNECT_TIMEOUT)
+                                && validate_shard(&shard).is_ok_and(|header| !after_boundary(&display, header.frame_id))
+                            {
+                                continue;
+                            }
                             let now = Instant::now();
                             match reassembler.push(shard.clone(), now) {
                                 Ok(event) => event,
@@ -713,6 +883,7 @@ impl Realtime {
                                 }
                             }
                         }
+                        Ok(_) => None,
                         Err(TransportError::InvalidDatagram) => {
                             self.stats.lock().unwrap().drop_datagram();
                             reassembler.drop_datagram(None, Instant::now())
@@ -724,11 +895,18 @@ impl Realtime {
             };
             match event {
                 Some(VideoEvent::Frame(frame)) => {
+                    if display_watch.has_changed().unwrap_or(false)
+                        || (await_idr && !frame.vflags.contains(VideoFlags::IS_KEYFRAME))
+                    {
+                        continue;
+                    }
+                    await_idr = false;
                     let recv_ts_us = self.timestamp();
                     let capture_to_recv_us = self.stats.lock().unwrap().receive(&frame, recv_ts_us);
                     self.frames.push(VideoFrame {
                         frame,
                         recv_ts_us,
+                        display: display.clone(),
                         capture_to_recv_us,
                     });
                 }
@@ -746,6 +924,14 @@ impl Realtime {
             }
         }
     }
+}
+
+fn after_boundary(display: &DisplayState, frame_id: u32) -> bool {
+    // The 32-bit frame counter wraps. Old datagrams can only overlap a live
+    // switch within the lifetime of the previous transport queues.
+    display.boundary.is_none_or(|(first, received)| {
+        received.elapsed() > QUIC_CONNECT_TIMEOUT || frame_id.wrapping_sub(first) < (1 << 31)
+    })
 }
 
 #[cfg(test)]

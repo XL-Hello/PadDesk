@@ -615,8 +615,30 @@ internal open class UniffiForeignFutureResultVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfaceHostApprovalProviderMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`hostName`: RustBuffer.ByValue,`verificationCode`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,)
+}
 internal interface UniffiCallbackInterfacePairingPinProviderMethod0 : com.sun.jna.Callback {
     fun callback(`uniffiHandle`: Long,`hostName`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "approveHost")
+internal open class UniffiVTableCallbackInterfaceHostApprovalProvider(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `approveHost`: UniffiCallbackInterfaceHostApprovalProviderMethod0? = null,
+) : Structure() {
+    class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `approveHost`: UniffiCallbackInterfaceHostApprovalProviderMethod0? = null,
+    ): UniffiVTableCallbackInterfaceHostApprovalProvider(`uniffiFree`,`uniffiClone`,`approveHost`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfaceHostApprovalProvider) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `approveHost` = other.`approveHost`
+    }
+
 }
 @Structure.FieldOrder("uniffiFree", "uniffiClone", "requestPin")
 internal open class UniffiVTableCallbackInterfacePairingPinProvider(
@@ -662,13 +684,25 @@ internal object IntegrityCheckingUniffiLib {
     }
     external fun uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_lan_connect(
     ): Int
+    external fun uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_standby(
+    ): Int
     external fun uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_usb_listen(
     ): Int
     external fun uniffi_pad_desk_client_checksum_method_paddeskclient_connect_lan(
     ): Int
+    external fun uniffi_pad_desk_client_checksum_method_paddeskclient_connect_lan_with_capabilities(
+    ): Int
     external fun uniffi_pad_desk_client_checksum_method_paddeskclient_discover_hosts(
     ): Int
+    external fun uniffi_pad_desk_client_checksum_method_paddeskclient_list_trusted_hosts(
+    ): Int
     external fun uniffi_pad_desk_client_checksum_method_paddeskclient_listen_usb_abstract(
+    ): Int
+    external fun uniffi_pad_desk_client_checksum_method_paddeskclient_revoke_trusted_host(
+    ): Int
+    external fun uniffi_pad_desk_client_checksum_method_paddeskclient_start_standby(
+    ): Int
+    external fun uniffi_pad_desk_client_checksum_method_paddesksession_current_display(
     ): Int
     external fun uniffi_pad_desk_client_checksum_method_paddesksession_cursor_snapshot(
     ): Int
@@ -694,6 +728,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_pad_desk_client_checksum_constructor_paddeskclient_new(
     ): Int
+    external fun uniffi_pad_desk_client_checksum_method_hostapprovalprovider_approve_host(
+    ): Int
     external fun uniffi_pad_desk_client_checksum_method_pairingpinprovider_request_pin(
     ): Int
     external fun ffi_pad_desk_client_uniffi_contract_version(
@@ -712,157 +748,172 @@ internal object UniffiLib {
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "pad_desk_client"))
+        uniffiCallbackInterfaceHostApprovalProvider.register(this)
         uniffiCallbackInterfacePairingPinProvider.register(this)
 
     }
     external fun uniffi_pad_desk_client_fn_clone_paddeskclient(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Long
-    external fun uniffi_pad_desk_client_fn_free_paddeskclient(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun uniffi_pad_desk_client_fn_constructor_paddeskclient_new(`stateDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): Long
-    external fun uniffi_pad_desk_client_fn_method_paddeskclient_cancel_lan_connect(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun uniffi_pad_desk_client_fn_method_paddeskclient_cancel_usb_listen(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun uniffi_pad_desk_client_fn_method_paddeskclient_connect_lan(`ptr`: Long,`address`: RustBuffer.ByValue,`expectedHostIdHex`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,`pinProvider`: RustBuffer.ByValue,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): Long
-    external fun uniffi_pad_desk_client_fn_method_paddeskclient_discover_hosts(`ptr`: Long,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_pad_desk_client_fn_method_paddeskclient_listen_usb_abstract(`ptr`: Long,`socketName`: RustBuffer.ByValue,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): Long
-    external fun uniffi_pad_desk_client_fn_clone_paddesksession(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Long
-    external fun uniffi_pad_desk_client_fn_free_paddesksession(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_cursor_snapshot(`ptr`: Long,`lastShapeId`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_disconnect(`ptr`: Long,`reclaimNow`: Byte,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_hud_stats(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_negotiated_display(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_next_video_frame(`ptr`: Long,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_report_decode_metrics(`ptr`: Long,`decodeUs`: Int,`presentUs`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_request_idr(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_send_key_event(`ptr`: Long,`seq`: Short,`scancode`: Short,`down`: Byte,`extended`: Byte,`modifiers`: Short,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_send_mouse_event(`ptr`: Long,`seq`: Short,`relative`: Byte,`buttons`: Byte,`x`: Short,`y`: Short,`wheelV`: Short,`wheelH`: Short,`clientTsUs`: Int,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_send_touch_frame(`ptr`: Long,`seq`: Short,`clientTsUs`: Int,`points`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun uniffi_pad_desk_client_fn_method_paddesksession_session_info(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun uniffi_pad_desk_client_fn_init_callback_vtable_pairingpinprovider(`vtable`: UniffiVTableCallbackInterfacePairingPinProvider,
-    ): Unit
-    external fun ffi_pad_desk_client_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun ffi_pad_desk_client_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun ffi_pad_desk_client_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
-    external fun ffi_pad_desk_client_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun ffi_pad_desk_client_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_u8(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_u8(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Int
-    external fun ffi_pad_desk_client_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_i8(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_i8(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Byte
-    external fun ffi_pad_desk_client_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_u16(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_u16(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Int
-    external fun ffi_pad_desk_client_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_i16(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_i16(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Short
-    external fun ffi_pad_desk_client_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_u32(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_u32(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Int
-    external fun ffi_pad_desk_client_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_i32(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_i32(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Int
-    external fun ffi_pad_desk_client_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_u64(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_u64(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Long
-    external fun ffi_pad_desk_client_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_i64(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_i64(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Long
-    external fun ffi_pad_desk_client_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_f32(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_f32(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Float
-    external fun ffi_pad_desk_client_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_f64(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_f64(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Double
-    external fun ffi_pad_desk_client_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_rust_buffer(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_rust_buffer(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): RustBuffer.ByValue
-    external fun ffi_pad_desk_client_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_cancel_void(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_free_void(`handle`: Long,
-    ): Unit
-    external fun ffi_pad_desk_client_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
-    ): Unit
+): Long
+external fun uniffi_pad_desk_client_fn_free_paddeskclient(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_constructor_paddeskclient_new(`stateDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Long
+external fun uniffi_pad_desk_client_fn_method_paddeskclient_cancel_lan_connect(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_method_paddeskclient_cancel_standby(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_method_paddeskclient_cancel_usb_listen(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_method_paddeskclient_connect_lan(`ptr`: Long,`address`: RustBuffer.ByValue,`expectedHostIdHex`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,`pinProvider`: RustBuffer.ByValue,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Long
+external fun uniffi_pad_desk_client_fn_method_paddeskclient_connect_lan_with_capabilities(`ptr`: Long,`address`: RustBuffer.ByValue,`expectedHostIdHex`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,`pinProvider`: RustBuffer.ByValue,`req`: RustBuffer.ByValue,`caps`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Long
+external fun uniffi_pad_desk_client_fn_method_paddeskclient_discover_hosts(`ptr`: Long,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun uniffi_pad_desk_client_fn_method_paddeskclient_list_trusted_hosts(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun uniffi_pad_desk_client_fn_method_paddeskclient_listen_usb_abstract(`ptr`: Long,`socketName`: RustBuffer.ByValue,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Long
+external fun uniffi_pad_desk_client_fn_method_paddeskclient_revoke_trusted_host(`ptr`: Long,`hostIdHex`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Byte
+external fun uniffi_pad_desk_client_fn_method_paddeskclient_start_standby(`ptr`: Long,`listenPort`: Short,`caps`: RustBuffer.ByValue,`approval`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Long
+external fun uniffi_pad_desk_client_fn_clone_paddesksession(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Long
+external fun uniffi_pad_desk_client_fn_free_paddesksession(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_method_paddesksession_current_display(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun uniffi_pad_desk_client_fn_method_paddesksession_cursor_snapshot(`ptr`: Long,`lastShapeId`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun uniffi_pad_desk_client_fn_method_paddesksession_disconnect(`ptr`: Long,`reclaimNow`: Byte,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_method_paddesksession_hud_stats(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun uniffi_pad_desk_client_fn_method_paddesksession_negotiated_display(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun uniffi_pad_desk_client_fn_method_paddesksession_next_video_frame(`ptr`: Long,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun uniffi_pad_desk_client_fn_method_paddesksession_report_decode_metrics(`ptr`: Long,`decodeUs`: Int,`presentUs`: Int,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_method_paddesksession_request_idr(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_method_paddesksession_send_key_event(`ptr`: Long,`seq`: Short,`scancode`: Short,`down`: Byte,`extended`: Byte,`modifiers`: Short,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_method_paddesksession_send_mouse_event(`ptr`: Long,`seq`: Short,`relative`: Byte,`buttons`: Byte,`x`: Short,`y`: Short,`wheelV`: Short,`wheelH`: Short,`clientTsUs`: Int,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_method_paddesksession_send_touch_frame(`ptr`: Long,`seq`: Short,`clientTsUs`: Int,`points`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun uniffi_pad_desk_client_fn_method_paddesksession_session_info(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun uniffi_pad_desk_client_fn_init_callback_vtable_hostapprovalprovider(`vtable`: UniffiVTableCallbackInterfaceHostApprovalProvider,
+): Unit
+external fun uniffi_pad_desk_client_fn_init_callback_vtable_pairingpinprovider(`vtable`: UniffiVTableCallbackInterfacePairingPinProvider,
+): Unit
+external fun ffi_pad_desk_client_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun ffi_pad_desk_client_rustbuffer_from_bytes(`bytes`: ForeignBytes.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun ffi_pad_desk_client_rustbuffer_free(`buf`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+): Unit
+external fun ffi_pad_desk_client_rustbuffer_reserve(`buf`: RustBuffer.ByValue,`additional`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun ffi_pad_desk_client_rust_future_poll_u8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_u8(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_u8(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_u8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Int
+external fun ffi_pad_desk_client_rust_future_poll_i8(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_i8(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_i8(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_i8(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Byte
+external fun ffi_pad_desk_client_rust_future_poll_u16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_u16(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_u16(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_u16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Int
+external fun ffi_pad_desk_client_rust_future_poll_i16(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_i16(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_i16(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_i16(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Short
+external fun ffi_pad_desk_client_rust_future_poll_u32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_u32(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_u32(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_u32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Int
+external fun ffi_pad_desk_client_rust_future_poll_i32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_i32(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_i32(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_i32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Int
+external fun ffi_pad_desk_client_rust_future_poll_u64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_u64(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_u64(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_u64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Long
+external fun ffi_pad_desk_client_rust_future_poll_i64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_i64(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_i64(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_i64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Long
+external fun ffi_pad_desk_client_rust_future_poll_f32(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_f32(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_f32(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_f32(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Float
+external fun ffi_pad_desk_client_rust_future_poll_f64(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_f64(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_f64(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_f64(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Double
+external fun ffi_pad_desk_client_rust_future_poll_rust_buffer(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_rust_buffer(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_rust_buffer(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_rust_buffer(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): RustBuffer.ByValue
+external fun ffi_pad_desk_client_rust_future_poll_void(`handle`: Long,`callback`: UniffiRustFutureContinuationCallback,`callbackData`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_cancel_void(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_free_void(`handle`: Long,
+): Unit
+external fun ffi_pad_desk_client_rust_future_complete_void(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
+): Unit
 
 
 }
@@ -881,16 +932,34 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_lan_connect() != 53256) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_standby() != 49762) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_usb_listen() != 14468) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_connect_lan() != 35862) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_connect_lan_with_capabilities() != 43186) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_discover_hosts() != 10516) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_list_trusted_hosts() != 31439) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_listen_usb_abstract() != 42667) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_revoke_trusted_host() != 45990) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_start_standby() != 15718) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pad_desk_client_checksum_method_paddesksession_current_display() != 51433) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pad_desk_client_checksum_method_paddesksession_cursor_snapshot() != 34423) {
@@ -927,6 +996,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pad_desk_client_checksum_constructor_paddeskclient_new() != 557) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pad_desk_client_checksum_method_hostapprovalprovider_approve_host() != 29860) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pad_desk_client_checksum_method_pairingpinprovider_request_pin() != 55731) {
@@ -1448,6 +1520,8 @@ public interface PadDeskClientInterface {
      */
     fun `cancelLanConnect`()
 
+    fun `cancelStandby`()
+
     /**
      * Wakes a pending USB listen from another thread. Safe to call while idle.
      */
@@ -1459,14 +1533,28 @@ public interface PadDeskClientInterface {
     fun `connectLan`(`address`: kotlin.String, `expectedHostIdHex`: kotlin.String?, `pin`: kotlin.String?, `pinProvider`: PairingPinProvider?, `req`: FfiDisplayReq): PadDeskSession
 
     /**
+     * QR/manual check-in with the measured display and decoder capabilities.
+     */
+    fun `connectLanWithCapabilities`(`address`: kotlin.String, `expectedHostIdHex`: kotlin.String?, `pin`: kotlin.String?, `pinProvider`: PairingPinProvider?, `req`: FfiDisplayReq, `caps`: FfiClientCapabilities): PadDeskSession
+
+    /**
      * Collects distinct hosts during the specified discovery window.
      */
     fun `discoverHosts`(`timeoutMs`: kotlin.UInt): List<FfiDiscoveredHost>
+
+    fun `listTrustedHosts`(): List<FfiTrustedHost>
 
     /**
      * Blocks for an Android/Linux abstract socket connection and negotiation.
      */
     fun `listenUsbAbstract`(`socketName`: kotlin.String, `req`: FfiDisplayReq): PadDeskSession
+
+    fun `revokeTrustedHost`(`hostIdHex`: kotlin.String): kotlin.Boolean
+
+    /**
+     * Run on a background thread. The first negotiated LAN or USB connection wins.
+     */
+    fun `startStandby`(`listenPort`: kotlin.UShort, `caps`: FfiClientCapabilities, `approval`: HostApprovalProvider): PadDeskSession
 
     companion object
 }
@@ -1593,6 +1681,18 @@ open class PadDeskClient: Disposable, AutoCloseable, PadDeskClientInterface
 
 
 
+    override fun `cancelStandby`()
+        =
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_pad_desk_client_fn_method_paddeskclient_cancel_standby(
+        it,
+        _status)
+}
+    }
+
+
+
 
     /**
      * Wakes a pending USB listen from another thread. Safe to call while idle.
@@ -1627,6 +1727,23 @@ open class PadDeskClient: Disposable, AutoCloseable, PadDeskClientInterface
 
 
     /**
+     * QR/manual check-in with the measured display and decoder capabilities.
+     */
+    @Throws(FfiException::class)override fun `connectLanWithCapabilities`(`address`: kotlin.String, `expectedHostIdHex`: kotlin.String?, `pin`: kotlin.String?, `pinProvider`: PairingPinProvider?, `req`: FfiDisplayReq, `caps`: FfiClientCapabilities): PadDeskSession {
+            return FfiConverterTypePadDeskSession.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_pad_desk_client_fn_method_paddeskclient_connect_lan_with_capabilities(
+        it,
+        FfiConverterString.lower(`address`),FfiConverterOptionalString.lower(`expectedHostIdHex`),FfiConverterOptionalString.lower(`pin`),FfiConverterOptionalTypePairingPinProvider.lower(`pinProvider`),FfiConverterTypeFfiDisplayReq.lower(`req`),FfiConverterTypeFfiClientCapabilities.lower(`caps`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
      * Collects distinct hosts during the specified discovery window.
      */
     @Throws(FfiException::class)override fun `discoverHosts`(`timeoutMs`: kotlin.UInt): List<FfiDiscoveredHost> {
@@ -1636,6 +1753,20 @@ open class PadDeskClient: Disposable, AutoCloseable, PadDeskClientInterface
     UniffiLib.uniffi_pad_desk_client_fn_method_paddeskclient_discover_hosts(
         it,
         FfiConverterUInt.lower(`timeoutMs`),_status)
+}
+    }
+    )
+    }
+
+
+
+    @Throws(FfiException::class)override fun `listTrustedHosts`(): List<FfiTrustedHost> {
+            return FfiConverterSequenceTypeFfiTrustedHost.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_pad_desk_client_fn_method_paddeskclient_list_trusted_hosts(
+        it,
+        _status)
 }
     }
     )
@@ -1653,6 +1784,37 @@ open class PadDeskClient: Disposable, AutoCloseable, PadDeskClientInterface
     UniffiLib.uniffi_pad_desk_client_fn_method_paddeskclient_listen_usb_abstract(
         it,
         FfiConverterString.lower(`socketName`),FfiConverterTypeFfiDisplayReq.lower(`req`),_status)
+}
+    }
+    )
+    }
+
+
+
+    @Throws(FfiException::class)override fun `revokeTrustedHost`(`hostIdHex`: kotlin.String): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_pad_desk_client_fn_method_paddeskclient_revoke_trusted_host(
+        it,
+        FfiConverterString.lower(`hostIdHex`),_status)
+}
+    }
+    )
+    }
+
+
+
+    /**
+     * Run on a background thread. The first negotiated LAN or USB connection wins.
+     */
+    @Throws(FfiException::class)override fun `startStandby`(`listenPort`: kotlin.UShort, `caps`: FfiClientCapabilities, `approval`: HostApprovalProvider): PadDeskSession {
+            return FfiConverterTypePadDeskSession.lift(
+    callWithHandle {
+    uniffiRustCallWithError(FfiException) { _status ->
+    UniffiLib.uniffi_pad_desk_client_fn_method_paddeskclient_start_standby(
+        it,
+        FfiConverterUShort.lower(`listenPort`),FfiConverterTypeFfiClientCapabilities.lower(`caps`),FfiConverterTypeHostApprovalProvider.lower(`approval`),_status)
 }
     }
     )
@@ -1795,6 +1957,8 @@ public object FfiConverterTypePadDeskClient: FfiConverter<PadDeskClient, Long> {
 
 public interface PadDeskSessionInterface {
 
+    fun `currentDisplay`(): FfiDisplayAck
+
     /**
      * Pass the last cursor shape applied locally, or 0 before receiving a shape.
      */
@@ -1922,6 +2086,19 @@ open class PadDeskSession: Disposable, AutoCloseable, PadDeskSessionInterface
             UniffiLib.uniffi_pad_desk_client_fn_clone_paddesksession(handle, status)
         }
     }
+
+    override fun `currentDisplay`(): FfiDisplayAck {
+            return FfiConverterTypeFfiDisplayAck.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_pad_desk_client_fn_method_paddesksession_current_display(
+        it,
+        _status)
+}
+    }
+    )
+    }
+
 
 
     /**
@@ -2113,6 +2290,59 @@ public object FfiConverterTypePadDeskSession: FfiConverter<PadDeskSession, Long>
 
 
 
+data class FfiClientCapabilities (
+    var `deviceName`: kotlin.String
+    ,
+    var `maxWidth`: kotlin.UShort
+    ,
+    var `maxHeight`: kotlin.UShort
+    ,
+    var `maxRefreshHz`: kotlin.UShort
+    ,
+    var `supportedCodecs`: List<kotlin.String>
+
+){
+
+
+
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiClientCapabilities: FfiConverterRustBuffer<FfiClientCapabilities> {
+    override fun read(buf: ByteBuffer): FfiClientCapabilities {
+        return FfiClientCapabilities(
+            FfiConverterString.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterUShort.read(buf),
+            FfiConverterSequenceString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiClientCapabilities) = (
+            FfiConverterString.allocationSize(value.`deviceName`) +
+            FfiConverterUShort.allocationSize(value.`maxWidth`) +
+            FfiConverterUShort.allocationSize(value.`maxHeight`) +
+            FfiConverterUShort.allocationSize(value.`maxRefreshHz`) +
+            FfiConverterSequenceString.allocationSize(value.`supportedCodecs`)
+    )
+
+    override fun write(value: FfiClientCapabilities, buf: ByteBuffer) {
+            FfiConverterString.write(value.`deviceName`, buf)
+            FfiConverterUShort.write(value.`maxWidth`, buf)
+            FfiConverterUShort.write(value.`maxHeight`, buf)
+            FfiConverterUShort.write(value.`maxRefreshHz`, buf)
+            FfiConverterSequenceString.write(value.`supportedCodecs`, buf)
+    }
+}
+
+
+
 data class FfiCursorSnapshot (
     var `visible`: kotlin.Boolean
     ,
@@ -2244,6 +2474,8 @@ data class FfiDisplayAck (
     var `isHevc`: kotlin.Boolean
     ,
     var `fullRangeColor`: kotlin.Boolean
+    ,
+    var `generation`: kotlin.ULong
 
 ){
 
@@ -2265,6 +2497,7 @@ public object FfiConverterTypeFfiDisplayAck: FfiConverterRustBuffer<FfiDisplayAc
             FfiConverterUShort.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
@@ -2273,7 +2506,8 @@ public object FfiConverterTypeFfiDisplayAck: FfiConverterRustBuffer<FfiDisplayAc
             FfiConverterUShort.allocationSize(value.`height`) +
             FfiConverterUShort.allocationSize(value.`refreshHz`) +
             FfiConverterBoolean.allocationSize(value.`isHevc`) +
-            FfiConverterBoolean.allocationSize(value.`fullRangeColor`)
+            FfiConverterBoolean.allocationSize(value.`fullRangeColor`) +
+            FfiConverterULong.allocationSize(value.`generation`)
     )
 
     override fun write(value: FfiDisplayAck, buf: ByteBuffer) {
@@ -2282,6 +2516,7 @@ public object FfiConverterTypeFfiDisplayAck: FfiConverterRustBuffer<FfiDisplayAc
             FfiConverterUShort.write(value.`refreshHz`, buf)
             FfiConverterBoolean.write(value.`isHevc`, buf)
             FfiConverterBoolean.write(value.`fullRangeColor`, buf)
+            FfiConverterULong.write(value.`generation`, buf)
     }
 }
 
@@ -2524,12 +2759,50 @@ public object FfiConverterTypeFfiTouchPoint: FfiConverterRustBuffer<FfiTouchPoin
 
 
 
+data class FfiTrustedHost (
+    /**
+     * Full certificate-derived device ID used when revoking the pin.
+     */
+    var `hostIdHex`: kotlin.String
+
+){
+
+
+
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiTrustedHost: FfiConverterRustBuffer<FfiTrustedHost> {
+    override fun read(buf: ByteBuffer): FfiTrustedHost {
+        return FfiTrustedHost(
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiTrustedHost) = (
+            FfiConverterString.allocationSize(value.`hostIdHex`)
+    )
+
+    override fun write(value: FfiTrustedHost, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostIdHex`, buf)
+    }
+}
+
+
+
 data class FfiVideoFrame (
     var `frameId`: kotlin.UInt
     ,
     var `captureTsUs`: kotlin.UInt
     ,
     var `recvTsUs`: kotlin.ULong
+    ,
+    var `displayGeneration`: kotlin.ULong
     ,
     var `isHevc`: kotlin.Boolean
     ,
@@ -2557,6 +2830,7 @@ public object FfiConverterTypeFfiVideoFrame: FfiConverterRustBuffer<FfiVideoFram
             FfiConverterUInt.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
             FfiConverterBoolean.read(buf),
@@ -2568,6 +2842,7 @@ public object FfiConverterTypeFfiVideoFrame: FfiConverterRustBuffer<FfiVideoFram
             FfiConverterUInt.allocationSize(value.`frameId`) +
             FfiConverterUInt.allocationSize(value.`captureTsUs`) +
             FfiConverterULong.allocationSize(value.`recvTsUs`) +
+            FfiConverterULong.allocationSize(value.`displayGeneration`) +
             FfiConverterBoolean.allocationSize(value.`isHevc`) +
             FfiConverterBoolean.allocationSize(value.`isKeyframe`) +
             FfiConverterBoolean.allocationSize(value.`isStaticSharp`) +
@@ -2578,6 +2853,7 @@ public object FfiConverterTypeFfiVideoFrame: FfiConverterRustBuffer<FfiVideoFram
             FfiConverterUInt.write(value.`frameId`, buf)
             FfiConverterUInt.write(value.`captureTsUs`, buf)
             FfiConverterULong.write(value.`recvTsUs`, buf)
+            FfiConverterULong.write(value.`displayGeneration`, buf)
             FfiConverterBoolean.write(value.`isHevc`, buf)
             FfiConverterBoolean.write(value.`isKeyframe`, buf)
             FfiConverterBoolean.write(value.`isStaticSharp`, buf)
@@ -2649,6 +2925,18 @@ sealed class FfiException: kotlin.Exception() {
             get() = ""
     }
 
+    class StandbyInProgress(
+        ) : FfiException() {
+        override val message
+            get() = ""
+    }
+
+    class StandbyCancelled(
+        ) : FfiException() {
+        override val message
+            get() = ""
+    }
+
 
 
 
@@ -2681,6 +2969,8 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 )
             8 -> FfiException.LanConnectInProgress()
             9 -> FfiException.Cancelled()
+            10 -> FfiException.StandbyInProgress()
+            11 -> FfiException.StandbyCancelled()
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
     }
@@ -2722,6 +3012,14 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 4UL
             )
             is FfiException.Cancelled -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is FfiException.StandbyInProgress -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is FfiException.StandbyCancelled -> (
                 // Add the size for the Int that specifies the variant plus the size needed for all fields
                 4UL
             )
@@ -2768,10 +3066,79 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 buf.putInt(9)
                 Unit
             }
+            is FfiException.StandbyInProgress -> {
+                buf.putInt(10)
+                Unit
+            }
+            is FfiException.StandbyCancelled -> {
+                buf.putInt(11)
+                Unit
+            }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 
 }
+
+
+
+
+
+public interface HostApprovalProvider {
+
+    fun `approveHost`(`hostName`: kotlin.String, `verificationCode`: kotlin.String): kotlin.Boolean
+
+    companion object
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfaceHostApprovalProvider {
+    internal object `approveHost`: UniffiCallbackInterfaceHostApprovalProviderMethod0 {
+        override fun callback(`uniffiHandle`: Long,`hostName`: RustBuffer.ByValue,`verificationCode`: RustBuffer.ByValue,`uniffiOutReturn`: ByteByReference,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypeHostApprovalProvider.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`approveHost`(
+                    FfiConverterString.lift(`hostName`),
+                    FfiConverterString.lift(`verificationCode`),
+                )
+            }
+            val writeReturn = { value: kotlin.Boolean -> uniffiOutReturn.setValue(FfiConverterBoolean.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypeHostApprovalProvider.handleMap.remove(handle)
+        }
+    }
+
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypeHostApprovalProvider.handleMap.clone(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfaceHostApprovalProvider.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
+        `approveHost`,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_pad_desk_client_fn_init_callback_vtable_hostapprovalprovider(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypeHostApprovalProvider: FfiConverterCallbackInterface<HostApprovalProvider>()
 
 
 
@@ -3045,6 +3412,34 @@ public object FfiConverterSequenceTypeFfiTouchPoint: FfiConverterRustBuffer<List
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiTouchPoint.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiTrustedHost: FfiConverterRustBuffer<List<FfiTrustedHost>> {
+    override fun read(buf: ByteBuffer): List<FfiTrustedHost> {
+        val len = buf.getInt()
+        return List<FfiTrustedHost>(len) {
+            FfiConverterTypeFfiTrustedHost.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiTrustedHost>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiTrustedHost.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiTrustedHost>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiTrustedHost.write(it, buf)
         }
     }
 }

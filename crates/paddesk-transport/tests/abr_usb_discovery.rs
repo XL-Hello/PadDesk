@@ -41,8 +41,8 @@ fn abr_congestion_decreases_and_usb_never_enables_fec() {
     assert_eq!(lan.update(&report).bitrate_kbps, 6_860);
     assert_eq!(lan.update(&report).bitrate_kbps, 6_000);
     let mut usb = AbrController::new(AbrLink::Usb, 120_000);
-    assert_eq!(usb.settings().bitrate_kbps, 80_000);
-    assert_eq!(usb.update(&report).bitrate_kbps, 56_000);
+    assert_eq!(usb.settings().bitrate_kbps, 120_000);
+    assert_eq!(usb.update(&report).bitrate_kbps, 84_000);
     assert_eq!(usb.settings().fec_parity_ratio, 0.0);
 }
 
@@ -56,15 +56,19 @@ fn abr_holds_on_jitter_then_increases_after_five_good_reports() {
     report.loss_permille = 0;
     report.fec_recovered = 2;
     assert_eq!(abr.update(&report).bitrate_kbps, 40_000);
+    report.loss_permille = 21;
+    assert_eq!(abr.update(&report).bitrate_kbps, 28_000);
     for _ in 0..4 {
-        assert_eq!(abr.update(&telemetry()).bitrate_kbps, 40_000);
+        assert_eq!(abr.update(&telemetry()).bitrate_kbps, 28_000);
     }
-    assert_eq!(abr.update(&telemetry()).bitrate_kbps, 44_000);
+    assert_eq!(abr.update(&telemetry()).bitrate_kbps, 30_800);
     assert_eq!(abr.settings().fec_parity_ratio, 0.0);
-    for _ in 0..5 {
+    for _ in 0..15 {
         abr.update(&telemetry());
     }
-    assert_eq!(abr.settings().bitrate_kbps, 45_000);
+    assert_eq!(abr.settings().bitrate_kbps, 40_000);
+    let lan = AbrController::new(AbrLink::Lan, 120_000);
+    assert_eq!(lan.settings().bitrate_kbps, 120_000);
 }
 
 fn video(frame_id: u32, vflags: VideoFlags) -> UsbMuxFrame {

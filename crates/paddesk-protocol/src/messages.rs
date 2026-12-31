@@ -94,6 +94,12 @@ pub struct ClientHello {
 /// ClientHello header flags used to establish mutual authorization.
 pub const HELLO_PEER_PINNED: u8 = 0x01;
 pub const HELLO_TRUST_LOOPBACK: u8 = 0x02;
+/// Client can switch display modes on the existing connection.
+pub const HELLO_LIVE_DISPLAY: u8 = 0x04;
+/// Client is waiting for the host to choose the display mode.
+pub const HELLO_STANDBY: u8 = 0x08;
+/// Host selects the mode; the client skips DisplayConfigReq.
+pub const SERVER_SELECTS_DISPLAY: u8 = 0x04;
 /// Indicates that the host observes input without injecting it into Windows.
 pub const SERVER_DRY_RUN_INPUT: u8 = 0x01;
 
@@ -230,6 +236,9 @@ messages! {
     DisplayConfigAck = 0x11: DisplayConfigAck, postcard;
     ForceIdrReq = 0x12: ForceIdrReq, fixed;
     SessionControl = 0x13: SessionControl, postcard;
+    // Sent immediately before a successful live ACK. Earlier frame IDs
+    // belong to the old pipeline, even if their datagrams arrive after the ACK.
+    DisplayVideoBoundary = 0x14: u32, postcard;
     Ping = 0x20: Ping, fixed;
     Pong = 0x21: Pong, fixed;
     TelemetryReport = 0x22: TelemetryReport, fixed;

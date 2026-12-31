@@ -290,6 +290,18 @@ impl Renderer {
         Ok(Some(started.elapsed()))
     }
 
+    pub fn release_swap_chain(self) -> Result<()> {
+        let context = self.video.cast::<ID3D11DeviceContext>()?;
+        drop(self);
+        // SAFETY: this is the renderer's live immediate context on its owning
+        // thread. The renderer's views and swap chain were released before flushing.
+        unsafe {
+            context.ClearState();
+            context.Flush();
+        }
+        Ok(())
+    }
+
     fn create_target(&self) -> Result<Target> {
         let properties = D2D1_RENDER_TARGET_PROPERTIES {
             r#type: D2D1_RENDER_TARGET_TYPE_HARDWARE,

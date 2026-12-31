@@ -12,6 +12,10 @@ use crate::quic::QuicAddress;
 pub const SERVICE_TYPE: &str = "_paddesk._udp.local.";
 pub const QUIC_PORT: u16 = 47890;
 pub const BROADCAST_PORT: u16 = 47891;
+pub const CLIENT_SERVICE_TYPE: &str = "_paddesk-client._udp.local.";
+pub const CLIENT_QUIC_PORT: u16 = 47892;
+pub const CLIENT_BROADCAST_PORT: u16 = 47893;
+const CLIENT_BEACON_MAGIC: &[u8] = b"PadDeskClient\0";
 pub const BEACON_INTERVAL: Duration = Duration::from_secs(2);
 const BEACON_MAGIC: &[u8] = b"PadDesk\0";
 const MAX_BEACON: usize = 512;
@@ -145,6 +149,22 @@ impl MdnsAdvertiser {
             ("codecs", advertisement.codecs.join(",")),
             ("port", advertisement.port.to_string()),
         ];
+        Self::register(
+            SERVICE_TYPE,
+            advertisement.port,
+            &id,
+            &instance,
+            &properties,
+        )
+    }
+
+    fn register(
+        service_type: &str,
+        port: u16,
+        id: &str,
+        instance: &str,
+        properties: &[(&str, String)],
+    ) -> Result<Self, DiscoveryError> {
         let interface_ips: Vec<_> = if_addrs::get_if_addrs()?
             .into_iter()
             .map(|interface| interface.ip())
@@ -154,16 +174,16 @@ impl MdnsAdvertiser {
             .copied()
             .filter(|ip| lan_address_rank(*ip).is_some())
             .collect();
-        if addresses.iter().any(IpAddr::is_ipv4) {
+        if service_type == CLIENT_SERVICE_TYPE || addresses.iter().any(IpAddr::is_ipv4) {
             addresses.retain(IpAddr::is_ipv4);
         }
         let mut service = ServiceInfo::new(
-            SERVICE_TYPE,
-            &instance,
+            service_type,
+            instance,
             &format!("paddesk-{id}.local."),
             addresses.as_slice(),
-            advertisement.port,
-            &properties[..],
+            port,
+            properties,
         )?;
         let fullname = service.get_fullname().to_owned();
         let daemon = Daemon(ServiceDaemon::new()?);
@@ -209,8 +229,12 @@ pub struct MdnsBrowser {
 
 impl MdnsBrowser {
     pub fn start() -> Result<Self, DiscoveryError> {
+        Self::browse(SERVICE_TYPE)
+    }
+
+    fn browse(service_type: &str) -> Result<Self, DiscoveryError> {
         let daemon = Daemon(ServiceDaemon::new()?);
-        let events = daemon.0.browse(SERVICE_TYPE)?;
+        let events = daemon.0.browse(service_type)?;
         Ok(Self {
             _daemon: daemon,
             events,
@@ -353,7 +377,10 @@ impl BroadcastAdvertiser {
         {
             return Err(DiscoveryError::InvalidAdvertisement);
         }
-        let beacon = encode_beacon(advertisement)?;
+        Self::bind_bytes(local_ip, encode_beacon(advertisement)?).await
+    }
+
+    async fn bind_bytes(local_ip: Ipv4Addr, beacon: Vec<u8>) -> Result<Self, DiscoveryError> {
         let socket = UdpSocket::bind(SocketAddrV4::new(local_ip, 0)).await?;
         socket.set_broadcast(true)?;
         Ok(Self { socket, beacon })
@@ -361,11 +388,15 @@ impl BroadcastAdvertiser {
 
     /// Run alongside mDNS. Cancelling the future stops the periodic beacons.
     pub async fn run(&self) -> Result<(), DiscoveryError> {
+        self.run_on(BROADCAST_PORT).await
+    }
+
+    async fn run_on(&self, port: u16) -> Result<(), DiscoveryError> {
         let mut timer = tokio::time::interval(BEACON_INTERVAL);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             timer.tick().await;
-            self.send_to(SocketAddrV4::new(Ipv4Addr::BROADCAST, BROADCAST_PORT))
+            self.send_to(SocketAddrV4::new(Ipv4Addr::BROADCAST, port))
                 .await?;
         }
     }
@@ -414,9 +445,283 @@ impl BroadcastBrowser {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClientAdvertisement {
+    pub id: DiscoveryId,
+    pub name: String,
+    pub port: u16,
+    pub max_width: u16,
+    pub max_height: u16,
+    pub max_refresh_hz: u16,
+    pub codecs: Vec<String>,
+}
+
+impl ClientAdvertisement {
+    fn validate(&self) -> Result<(), DiscoveryError> {
+        Advertisement {
+            id: self.id,
+            name: self.name.clone(),
+            port: self.port,
+            codecs: self.codecs.clone(),
+        }
+        .validate()?;
+        if self.max_width < 16 || self.max_height < 16 || self.max_refresh_hz == 0 {
+            return Err(DiscoveryError::InvalidAdvertisement);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredClient {
+    pub advertisement: ClientAdvertisement,
+    pub addresses: Vec<SocketAddr>,
+}
+
+impl DiscoveredClient {
+    pub fn new(
+        advertisement: ClientAdvertisement,
+        addresses: impl IntoIterator<Item = SocketAddr>,
+    ) -> Option<Self> {
+        advertisement.validate().ok()?;
+        let mut ranked: Vec<_> = addresses
+            .into_iter()
+            .filter(|addr| addr.is_ipv4() && addr.port() == advertisement.port)
+            .filter_map(|addr| Some((lan_address_rank(addr.ip())?, addr)))
+            .collect();
+        ranked.sort_unstable();
+        ranked.dedup();
+        (!ranked.is_empty()).then(|| Self {
+            advertisement,
+            addresses: ranked.into_iter().map(|(_, addr)| addr).collect(),
+        })
+    }
+}
+
+pub struct ClientMdnsAdvertiser {
+    _advertiser: MdnsAdvertiser,
+}
+
+impl ClientMdnsAdvertiser {
+    pub fn start(ad: &ClientAdvertisement) -> Result<Self, DiscoveryError> {
+        ad.validate()?;
+        let id = hex::encode(ad.id);
+        let properties = [
+            ("v", "1".into()),
+            ("id", id.clone()),
+            ("name", ad.name.clone()),
+            ("codecs", ad.codecs.join(",")),
+            ("port", ad.port.to_string()),
+            ("max_width", ad.max_width.to_string()),
+            ("max_height", ad.max_height.to_string()),
+            ("max_refresh_hz", ad.max_refresh_hz.to_string()),
+        ];
+        Ok(Self {
+            _advertiser: MdnsAdvertiser::register(
+                CLIENT_SERVICE_TYPE,
+                ad.port,
+                &id,
+                &format!("PadDesk-Client-{id}"),
+                &properties,
+            )?,
+        })
+    }
+}
+
+pub enum ClientMdnsEvent {
+    Resolved {
+        fullname: String,
+        client: DiscoveredClient,
+    },
+    Removed {
+        fullname: String,
+    },
+}
+
+pub struct ClientMdnsBrowser(MdnsBrowser);
+
+impl ClientMdnsBrowser {
+    pub fn start() -> Result<Self, DiscoveryError> {
+        Ok(Self(MdnsBrowser::browse(CLIENT_SERVICE_TYPE)?))
+    }
+
+    pub async fn next(&self) -> Result<ClientMdnsEvent, DiscoveryError> {
+        loop {
+            match self
+                .0
+                .events
+                .recv_async()
+                .await
+                .map_err(|_| DiscoveryError::BrowserClosed)?
+            {
+                ServiceEvent::ServiceResolved(service) => {
+                    if let Some(client) = resolve_client(&service) {
+                        return Ok(ClientMdnsEvent::Resolved {
+                            fullname: service.get_fullname().into(),
+                            client,
+                        });
+                    }
+                }
+                ServiceEvent::ServiceRemoved(_, fullname) => {
+                    return Ok(ClientMdnsEvent::Removed { fullname });
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn resolve_client(service: &ResolvedService) -> Option<DiscoveredClient> {
+    let host = resolve_service(service)?;
+    let ad = host.advertisement;
+    DiscoveredClient::new(
+        ClientAdvertisement {
+            id: ad.id,
+            name: ad.name,
+            port: ad.port,
+            codecs: ad.codecs,
+            max_width: service.get_property_val_str("max_width")?.parse().ok()?,
+            max_height: service.get_property_val_str("max_height")?.parse().ok()?,
+            max_refresh_hz: service
+                .get_property_val_str("max_refresh_hz")?
+                .parse()
+                .ok()?,
+        },
+        host.addresses,
+    )
+}
+
+#[derive(Serialize, Deserialize)]
+struct ClientBeacon {
+    #[serde(flatten)]
+    device: Beacon,
+    max_width: u16,
+    max_height: u16,
+    max_refresh_hz: u16,
+}
+
+pub struct ClientBroadcastAdvertiser(BroadcastAdvertiser);
+
+impl ClientBroadcastAdvertiser {
+    pub async fn bind(local: Ipv4Addr, ad: &ClientAdvertisement) -> Result<Self, DiscoveryError> {
+        ad.validate()?;
+        let mut bytes = CLIENT_BEACON_MAGIC.to_vec();
+        serde_json::to_writer(
+            &mut bytes,
+            &ClientBeacon {
+                device: Beacon {
+                    v: 1,
+                    id: hex::encode(ad.id),
+                    name: ad.name.clone(),
+                    codecs: ad.codecs.clone(),
+                    port: ad.port,
+                },
+                max_width: ad.max_width,
+                max_height: ad.max_height,
+                max_refresh_hz: ad.max_refresh_hz,
+            },
+        )
+        .map_err(|_| DiscoveryError::InvalidAdvertisement)?;
+        if bytes.len() > MAX_BEACON {
+            return Err(DiscoveryError::InvalidAdvertisement);
+        }
+        Ok(Self(BroadcastAdvertiser::bind_bytes(local, bytes).await?))
+    }
+
+    pub async fn run(&self) -> Result<(), DiscoveryError> {
+        self.0.run_on(CLIENT_BROADCAST_PORT).await
+    }
+}
+
+pub struct ClientBroadcastBrowser(BroadcastBrowser);
+
+impl ClientBroadcastBrowser {
+    pub async fn start() -> Result<Self, DiscoveryError> {
+        Ok(Self(
+            BroadcastBrowser::bind(SocketAddrV4::new(
+                Ipv4Addr::UNSPECIFIED,
+                CLIENT_BROADCAST_PORT,
+            ))
+            .await?,
+        ))
+    }
+
+    pub async fn next(&self) -> Result<DiscoveredClient, DiscoveryError> {
+        let mut bytes = [0; MAX_BEACON + 1];
+        loop {
+            match self.0.socket.recv_from(&mut bytes).await {
+                Ok((len, source)) if len <= MAX_BEACON => {
+                    if let Some(client) = decode_client_beacon(&bytes[..len], source) {
+                        return Ok(client);
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if cfg!(windows) && error.raw_os_error() == Some(10040) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+}
+
+fn decode_client_beacon(bytes: &[u8], mut source: SocketAddr) -> Option<DiscoveredClient> {
+    let beacon: ClientBeacon =
+        serde_json::from_slice(bytes.strip_prefix(CLIENT_BEACON_MAGIC)?).ok()?;
+    let info = beacon.device;
+    if info.v != 1 {
+        return None;
+    }
+    let mut id = [0; 8];
+    hex::decode_to_slice(info.id, &mut id).ok()?;
+    source.set_port(info.port);
+    DiscoveredClient::new(
+        ClientAdvertisement {
+            id,
+            name: info.name,
+            port: info.port,
+            codecs: info.codecs,
+            max_width: beacon.max_width,
+            max_height: beacon.max_height,
+            max_refresh_hz: beacon.max_refresh_hz,
+        },
+        [source],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn client_advertisement_keeps_only_ipv4_and_ranks_private_addresses_first() {
+        let advertisement = ClientAdvertisement {
+            id: [3; 8],
+            name: "Tablet".into(),
+            port: CLIENT_QUIC_PORT,
+            max_width: 2880,
+            max_height: 1800,
+            max_refresh_hz: 120,
+            codecs: vec!["hevc".into(), "h264".into()],
+        };
+        let addresses = [
+            "[fe80::1234%4]:47892",
+            "[fd00::1]:47892",
+            "8.8.8.8:47892",
+            "192.168.1.10:47892",
+            "192.168.1.10:47892",
+            "192.168.1.10:47890",
+            "169.254.1.10:47892",
+        ];
+        let found = DiscoveredClient::new(
+            advertisement.clone(),
+            addresses.map(|addr| addr.parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(found.advertisement, advertisement);
+        assert_eq!(
+            found.addresses,
+            ["192.168.1.10:47892", "8.8.8.8:47892"].map(|addr| addr.parse().unwrap())
+        );
+    }
 
     #[test]
     fn lan_resolution_filters_unusable_addresses_and_prefers_private_ipv4() {

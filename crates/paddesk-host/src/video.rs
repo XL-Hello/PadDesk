@@ -79,6 +79,7 @@ impl Drop for Mta {
 
 struct Shared {
     frames: Mutex<FrameQueue>,
+    next_frame_id: AtomicU32,
     fec_worker: Arc<Semaphore>,
     recovery_released: AtomicBool,
     ready: Notify,
@@ -156,9 +157,11 @@ impl Video {
         mode: &DisplayConfigReq,
         clock: Clock,
         bitrate: u32,
+        frame_start: u32,
     ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
         let shared = Arc::new(Shared {
             frames: Mutex::new(FrameQueue::default()),
+            next_frame_id: AtomicU32::new(frame_start),
             fec_worker: Arc::new(Semaphore::new(1)),
             recovery_released: AtomicBool::new(false),
             ready: Notify::new(),
@@ -317,8 +320,7 @@ impl Video {
                     .context("peer has no QUIC datagram capacity")?;
                 let fec = f32::from_bits(self.shared.fec.load(Relaxed));
                 let permit = self.shared.fec_worker.clone().acquire_owned().await?;
-                let transport = sender.clone();
-                let (worker, submission) = tokio::task::spawn_blocking(move || {
+                let (worker, packets) = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
                     let packets = packetizer.packetize_with_limit(
                         id,
@@ -328,13 +330,13 @@ impl Video {
                         fec,
                         max,
                     );
-                    let submission = packets
-                        .map_err(TransportError::from)
-                        .and_then(|packets| transport.send_lan_video(packets));
-                    (packetizer, submission)
+                    (packetizer, packets)
                 })
                 .await?;
                 packetizer = worker;
+                let submission = packets
+                    .map_err(TransportError::from)
+                    .and_then(|packets| sender.send_lan_video(packets));
                 let result = match submission {
                     Ok(submission) => submission.wait().await,
                     Err(error) => Err(error),
@@ -353,10 +355,16 @@ impl Video {
         }
     }
 
-    pub async fn send_cursor(&self, sender: &SessionSender) -> Result<()> {
+    pub fn stop_and_next_frame(self) -> u32 {
+        let shared = self.shared.clone();
+        drop(self);
+        shared.next_frame_id.load(Relaxed)
+    }
+
+    pub async fn send_cursor(&self, sender: &SessionSender, seq: &mut u16) -> Result<()> {
         tokio::select! {
             result = self.send_shapes(sender) => result,
-            result = self.send_moves(sender) => result,
+            result = self.send_moves(sender, seq) => result,
         }
     }
 
@@ -391,10 +399,9 @@ impl Video {
         }
     }
 
-    async fn send_moves(&self, sender: &SessionSender) -> Result<()> {
+    async fn send_moves(&self, sender: &SessionSender, seq: &mut u16) -> Result<()> {
         let mut rx = self.cursor.clone();
         rx.mark_changed();
-        let mut seq = 0u16;
         // Repeat the latest location to recover a lost final datagram on a static screen.
         let mut retry = tokio::time::interval(Duration::from_millis(200));
         retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -405,14 +412,14 @@ impl Video {
             }
             if let Some(update) = &*rx.borrow_and_update() {
                 sender.send_cursor_move(CursorMove {
-                    seq,
+                    seq: *seq,
                     shape_id_low32: update.shape_id.unwrap_or_default() as u32,
                     x_norm: update.x_norm,
                     y_norm: update.y_norm,
                     visible: u8::from(update.visible),
                     flags: 0,
                 })?;
-                seq = seq.wrapping_add(1);
+                *seq = seq.wrapping_add(1);
             }
         }
     }
@@ -662,7 +669,8 @@ impl Pipeline {
                 self.latencies
                     .push_back(frame.encode_latency.as_secs_f64() * 1000.);
                 self.samples += 1;
-                shared.push(self.count, frame);
+                let id = shared.next_frame_id.fetch_add(1, Relaxed);
+                shared.push(id, frame);
                 self.count = self.count.wrapping_add(1);
             }
             let now = Instant::now();

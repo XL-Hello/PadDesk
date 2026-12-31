@@ -18,6 +18,7 @@ pub struct AbrSettings {
 pub struct AbrController {
     link: AbrLink,
     settings: AbrSettings,
+    max_kbps: u32,
     last_rtt_us: Option<u32>,
     rtt_rise_us: u32,
     rtt_rises: u8,
@@ -25,11 +26,13 @@ pub struct AbrController {
 }
 
 impl AbrController {
+    /// Adapt down from the requested encoder bitrate and recover up to it.
     pub fn new(link: AbrLink, bitrate_kbps: u32) -> Self {
         Self {
             link,
+            max_kbps: bitrate_kbps,
             settings: AbrSettings {
-                bitrate_kbps: bitrate_kbps.clamp(MIN_KBPS, link.max_kbps()),
+                bitrate_kbps,
                 fec_parity_ratio: 0.0,
             },
             last_rtt_us: None,
@@ -47,7 +50,9 @@ impl AbrController {
     pub fn update(&mut self, report: &TelemetryReport) -> AbrSettings {
         let rtt_increase = self.track_rtt(report.rtt_us);
         if report.loss_permille > 20 || rtt_increase || report.queue_depth >= 2 {
-            self.settings.bitrate_kbps = (self.settings.bitrate_kbps * 70 / 100).max(MIN_KBPS);
+            self.settings.bitrate_kbps = (u64::from(self.settings.bitrate_kbps) * 70 / 100) as u32;
+            self.settings.bitrate_kbps =
+                self.settings.bitrate_kbps.max(MIN_KBPS.min(self.max_kbps));
             self.settings.fec_parity_ratio = self.link.fec(0.20);
             self.stable_reports = 0;
         } else if report.loss_permille != 0 || report.fec_recovered != 0 {
@@ -56,8 +61,9 @@ impl AbrController {
         } else if report.decode_avg_us < 8_000 {
             self.stable_reports += 1;
             if self.stable_reports == 5 {
-                self.settings.bitrate_kbps =
-                    (self.settings.bitrate_kbps * 110 / 100).min(self.link.max_kbps());
+                self.settings.bitrate_kbps = (u64::from(self.settings.bitrate_kbps) * 110 / 100)
+                    .min(u64::from(self.max_kbps))
+                    as u32;
                 self.settings.fec_parity_ratio = self.link.fec(0.0);
                 self.stable_reports = 0;
             }
@@ -86,13 +92,6 @@ impl AbrController {
 }
 
 impl AbrLink {
-    fn max_kbps(self) -> u32 {
-        match self {
-            Self::Lan => 45_000,
-            Self::Usb => 80_000,
-        }
-    }
-
     fn fec(self, ratio: f32) -> f32 {
         match self {
             Self::Lan => ratio,
