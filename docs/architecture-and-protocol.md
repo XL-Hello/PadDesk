@@ -392,9 +392,14 @@ USB 3.2 Gen 1 / USB 2.0 Bulk 管道本身具备硬件级 CRC 校验与底层自�
 | `0x43` | `PenEvent` *(预留)* | Input | 定长 24B | Phase 2 预留：压感、倾斜 X/Y、悬停、侧键 |
 | `0x50` | `ClipboardSync` *(P1)* | Control | `postcard` | `seq: u32`, `mime: TextUtf8`, `content: String` |
 
-### 6.3 视频数据面分片头（LAN QUIC Datagram Wire Format）
+### 6.3 视频数据面与光标 Datagram 协议（LAN QUIC Datagram Wire Format）
 
-单个 QUIC Datagram 严格控制在 `≤ 1200 Bytes`（避开局域网路径 MTU 分片），头部固定 **16 字节**：
+单个 QUIC Datagram 严格控制在 `≤ 1200 Bytes`（避开局域网路径 MTU 分片）。为在同一 QUIC Datagram 通道上零歧义区分视频分片与高频光标坐标，**字节 0 固定为 1 字节 Datagram 类型标识（Discriminator Tag）**：
+
+- **`0x01`（VideoShard）**：`[tag=0x01 (1B)] + [VideoShardHeader (16B)] + [shard_payload (偶数长度, ≤ 1182B)]`（总长 ≤ 1199B ≤ 1200B）
+- **`0x02`（CursorMove）**：`[tag=0x02 (1B)] + [CursorMove (12B)]`（固定总长 13B）
+
+**VideoShardHeader（偏移 1..17，固定 16 字节，Little-Endian）**：
 
 ```text
  0                   1                   2                   3
@@ -408,7 +413,7 @@ USB 3.2 Gen 1 / USB 2.0 Bulk 管道本身具备硬件级 CRC 校验与底层自�
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |        shard_idx (u16)        |       payload_len (u16)       |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|               shard_payload (<= 1184 Bytes)                   |
+|      shard_payload (even length, <= 1182 Bytes)               |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 ```
 
@@ -418,9 +423,11 @@ USB 3.2 Gen 1 / USB 2.0 Bulk 管道本身具备硬件级 CRC 校验与底层自�
   - `Bit 2 (0x04)`：`CODEC_HEVC`（`1` = HEVC/H.265，`0` = H.264）
   - `Bit 3 (0x08)`：`IS_FEC_PARITY`（`1` = Reed-Solomon 校验分片，`0` = 数据分片）
   - `Bit 4 (0x10)`：`END_OF_FRAME`（本帧最后一个 FEC 分组）
-- **FEC 分组与重组规则**：
-  - 当一帧较大（如 2.8K IDR 帧约 120KB ≈ 105 个分片）时，按每组最多 `data_cnt ≤ 32` 个数据片划分为多个 `fec_group`，每组动态附加 `parity_cnt` 个 RS 校验片（无丢包时 `parity_cnt = 0` 或 `1`；丢包率 1%–5% 时动态升至 `10%–20%`）。
-  - 客户端每个 `fec_group` 收齐任意 `data_cnt` 个分片后立即还原完整分组；整帧所有分组就绪立即交付硬解；若某非关键帧丢失无法恢复，客户端置 `awaiting_idr = true` 并立刻发 `ForceIdrReq (PLI)`（100ms 内去重防风暴），丢弃后续依赖帧直至收到新 IDR，彻底杜绝长时间绿色花屏。
+- **FEC 分组、偶数字节分片与重组规则（RS16）**：
+  - 因 `reed-solomon-simd` RS16 要求同组所有分片具有相同的**偶数字节长度**（`shard_len` 为偶数且 `≤ 1182`），每组（最多 `data_cnt ≤ 32` 数据片，单帧最多 256 组）受 RS 保护的数据布局为：`[group_annex_b_len (u32 LE, 4B)] + [group_annex_b_bytes] + [0x00 补齐至 data_cnt * shard_len]`。
+  - 发送端按每组动态附加 `parity_cnt` 个 RS 校验片（无丢包时 `parity_cnt = 0` 或 `1`；丢包率 1%–5% 时动态升至 `10%–20%`）。
+  - 客户端每个 `fec_group` 收齐任意 `data_cnt` 个分片后立即还原完整分组，校验 `group_annex_b_len ≤ data_cnt * shard_len - 4` 后按精确长度截断尾部补齐字节（接收端忽略截断区填充字节值）；整帧所有分组 `0..=last_group` 就绪立即交付硬解；若某非关键帧丢失无法恢复，客户端置 `awaiting_idr = true` 并立刻发 `ForceIdrReq (PLI)`（100ms 内去重防风暴），丢弃后续依赖帧直至收到新 IDR，彻底杜绝长时间绿色花屏。
+  - 单个损坏或格式异常的不可靠媒体 Datagram 仅丢弃该分组/帧并计数（触发节流 PLI 自愈），**绝不中断整个 QUIC 会话或输入/控制通道**。
 
 > **USB 通道优化**：USB 走可靠 Bulk 隧道，视频帧直接用 `chan = 3` 整帧发送（只需携带 10 字节精简视频头 `frame_id(4B) + capture_ts_us(4B) + vflags(1B) + reserved(1B)` + 完整 Annex-B 负载），零分片拷贝与零 FEC 开销！
 
