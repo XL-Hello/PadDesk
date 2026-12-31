@@ -334,6 +334,17 @@ impl TransportSession {
         self.state.authorized.load(Ordering::Acquire)
     }
 
+    /// Opt in to certificate pinning without a PIN for local PoC sessions.
+    pub fn trust_loopback_peer(&self) -> Result<(), TransportError> {
+        if !self.state.connection.remote_address().ip().is_loopback() {
+            return Err(TransportError::PairingRejected);
+        }
+        self.trust
+            .pin(self.peer_id(), self.state.peer_fingerprint)?;
+        self.state.authorized.store(true, Ordering::Release);
+        Ok(())
+    }
+
     pub fn close(&self) {
         self.state.connection.close(0u32.into(), b"session closed");
     }

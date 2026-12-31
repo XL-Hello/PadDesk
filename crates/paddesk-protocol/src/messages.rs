@@ -91,6 +91,12 @@ pub struct ClientHello {
     pub link_hint: LinkType,
 }
 
+/// ClientHello header flags used to establish mutual authorization.
+pub const HELLO_PEER_PINNED: u8 = 0x01;
+pub const HELLO_TRUST_LOOPBACK: u8 = 0x02;
+/// Indicates that the host observes input without injecting it into Windows.
+pub const SERVER_DRY_RUN_INPUT: u8 = 0x01;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerHello {
     pub proto_ver: u16,

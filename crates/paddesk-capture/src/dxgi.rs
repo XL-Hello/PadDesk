@@ -139,7 +139,7 @@ pub fn adapters() -> Result<Vec<IDXGIAdapter1>> {
 }
 
 fn find_output(
-    target: Option<&OutputTarget>,
+    device_name: Option<&str>,
     adapter_luid: Option<LUID>,
 ) -> Result<(IDXGIAdapter1, IDXGIOutput)> {
     // SAFETY: enumeration and description calls use live, locally owned interfaces.
@@ -147,9 +147,7 @@ fn find_output(
         let mut fallback = None;
         for adapter in adapters()? {
             let luid = adapter.GetDesc1()?.AdapterLuid;
-            if adapter_luid.is_some_and(|wanted| wanted != luid)
-                || target.is_some_and(|target| target.adapter_luid != luid)
-            {
+            if adapter_luid.is_some_and(|wanted| wanted != luid) {
                 continue;
             }
             for index in 0.. {
@@ -162,14 +160,14 @@ fn find_output(
                 if !desc.AttachedToDesktop.as_bool() {
                     continue;
                 }
-                if let Some(target) = target {
+                if let Some(device_name) = device_name {
                     let end = desc
                         .DeviceName
                         .iter()
                         .position(|&c| c == 0)
                         .unwrap_or(desc.DeviceName.len());
                     if String::from_utf16_lossy(&desc.DeviceName[..end])
-                        .eq_ignore_ascii_case(&target.gdi_device_name)
+                        .eq_ignore_ascii_case(device_name)
                     {
                         return Ok((adapter, output));
                     }
@@ -238,12 +236,42 @@ pub struct DesktopCapture {
 
 impl DesktopCapture {
     pub fn new(target: Option<OutputTarget>) -> Result<Self> {
-        let (adapter, output) = find_output(target.as_ref(), None)?;
+        let (adapter, output) = find_output(
+            target
+                .as_ref()
+                .map(|target| target.gdi_device_name.as_str()),
+            target.as_ref().map(|target| target.adapter_luid),
+        )?;
         Self::open(GraphicsDevice::on_adapter(&adapter)?, target, output)
     }
 
+    /// Opens the DXGI output matching a display configuration source name.
+    /// Indirect displays may expose different adapter LUIDs to CCD and DXGI.
+    pub fn for_display_name(device_name: &str) -> Result<Self> {
+        let (adapter, output) = find_output(Some(device_name), None)?;
+        let graphics = GraphicsDevice::on_adapter(&adapter)?;
+        let target = OutputTarget {
+            adapter_luid: graphics.adapter_luid(),
+            gdi_device_name: device_name.into(),
+        };
+        Self::open(graphics, Some(target), output)
+    }
+
     pub fn on_device(graphics: GraphicsDevice, target: Option<OutputTarget>) -> Result<Self> {
-        let (_, output) = find_output(target.as_ref(), Some(graphics.adapter_luid()))?;
+        if target
+            .as_ref()
+            .is_some_and(|target| target.adapter_luid != graphics.adapter_luid())
+        {
+            return Err(CaptureError::Configuration(
+                "requested DXGI desktop output unavailable",
+            ));
+        }
+        let (_, output) = find_output(
+            target
+                .as_ref()
+                .map(|target| target.gdi_device_name.as_str()),
+            Some(graphics.adapter_luid()),
+        )?;
         Self::open(graphics, target, output)
     }
 
@@ -294,7 +322,12 @@ impl DesktopCapture {
         self.pool.clear();
         self.cursor_shape = None;
         self.sharp_sent = false;
-        let (_, output) = find_output(self.target.as_ref(), Some(self.graphics.adapter_luid()))?;
+        let (_, output) = find_output(
+            self.target
+                .as_ref()
+                .map(|target| target.gdi_device_name.as_str()),
+            Some(self.graphics.adapter_luid()),
+        )?;
         let (duplication, bounds, desc) = duplicate(&self.graphics, &output)?;
         self.duplication = Some(duplication);
         self.bounds = bounds;
@@ -396,7 +429,8 @@ impl DesktopCapture {
             source.GetDesc(&mut desc);
             desc.Usage = D3D11_USAGE_DEFAULT;
             desc.CPUAccessFlags = 0;
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+            // Shader-only surfaces cannot be used as video processor inputs.
+            desc.BindFlags = (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32;
             desc.MiscFlags = 0;
             self.graphics
                 .device()

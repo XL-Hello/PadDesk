@@ -5,6 +5,10 @@ members = [
     "crates/paddesk-capture",
     "crates/paddesk-codec",
     "crates/paddesk-transport",
+    "crates/paddesk-input",
+    "crates/paddesk-host",
+    "crates/paddesk-client-core",
+    "crates/paddesk-client-desktop",
 ]
 resolver = "2"
 
