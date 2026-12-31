@@ -1,11 +1,11 @@
-use std::{env, path::PathBuf};
+use std::{collections::BTreeMap, env, path::PathBuf};
 
 use paddesk_display::{VddBackend, VirtualDisplayBackend};
 use paddesk_host::{
-    Backend, CodecId, ConnectedClient, DisplayPreset, HostConfig, HostController, LinkType,
-    PairingRequest, UsbAndroidDevice,
+    Backend, CodecId, ConnectedClient, DiscoveredDevice, DisplayPreset, HostConfig, HostController,
+    LinkType, PairingRequest,
 };
-use paddesk_transport::{adb::UsbSpeed, identity::TrustStore};
+use paddesk_transport::identity::TrustStore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
@@ -28,10 +28,16 @@ pub enum DisplayBackend {
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Settings {
+pub struct TransportSettings {
     pub backend: DisplayBackend,
     pub enable_lan: bool,
     pub enable_usb: bool,
+}
+
+#[derive(Clone, Copy, Serialize)]
+pub struct Settings {
+    #[serde(flatten)]
+    pub transport: TransportSettings,
     #[serde(flatten)]
     pub preset: Preset,
 }
@@ -40,22 +46,18 @@ impl Default for Settings {
     fn default() -> Self {
         let config = HostConfig::default();
         Self {
-            backend: DisplayBackend::Vdd,
-            enable_lan: config.enable_lan,
-            enable_usb: config.enable_usb,
+            transport: TransportSettings {
+                backend: DisplayBackend::Vdd,
+                enable_lan: config.enable_lan,
+                enable_usb: config.enable_usb,
+            },
             preset: DisplayPreset::from(&config).into(),
         }
     }
 }
 
-impl From<Settings> for HostConfig {
-    fn from(settings: Settings) -> Self {
-        let Preset {
-            width,
-            height,
-            hz,
-            codec,
-        } = settings.preset;
+impl From<TransportSettings> for HostConfig {
+    fn from(settings: TransportSettings) -> Self {
         Self {
             backend: match settings.backend {
                 DisplayBackend::Vdd => Backend::Vdd,
@@ -63,10 +65,6 @@ impl From<Settings> for HostConfig {
             },
             enable_lan: settings.enable_lan,
             enable_usb: settings.enable_usb,
-            width,
-            height,
-            hz,
-            codec: codec.into(),
             state_dir: Some(host_data_dir()),
             ..Self::default()
         }
@@ -99,23 +97,23 @@ impl From<CodecId> for Codec {
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Preset {
     pub width: u16,
     pub height: u16,
     pub hz: u16,
     pub codec: Codec,
+    pub target_bitrate_kbps: u32,
 }
 
-impl Preset {
-    pub fn validate(self) -> Result<(), String> {
-        if matches!(
-            (self.width, self.height),
-            (2880, 1800) | (2160, 1350) | (1920, 1200) | (1920, 1080)
-        ) && matches!(self.hz, 60 | 90 | 120)
-        {
-            Ok(())
-        } else {
-            Err("请选择受支持的分辨率和刷新率".into())
+impl From<Preset> for DisplayPreset {
+    fn from(preset: Preset) -> Self {
+        Self {
+            width: preset.width,
+            height: preset.height,
+            hz: preset.hz,
+            codec: preset.codec.into(),
+            target_bitrate_kbps: preset.target_bitrate_kbps,
         }
     }
 }
@@ -127,6 +125,7 @@ impl From<DisplayPreset> for Preset {
             height: preset.height,
             hz: preset.hz,
             codec: preset.codec.into(),
+            target_bitrate_kbps: preset.target_bitrate_kbps,
         }
     }
 }
@@ -222,20 +221,33 @@ impl Service {
                 || env::var("COMPUTERNAME").unwrap_or_else(|_| "PadDesk Host".into()),
                 |host| host.host_name.clone(),
             ),
-            addresses: live.map_or_else(Vec::new, |host| {
+            local_ipv4_addresses: live.map_or_else(Vec::new, |host| {
                 host.local_ipv4_addresses
                     .iter()
                     .map(ToString::to_string)
                     .collect()
             }),
-            port: live.and_then(|host| host.listen_port),
-            usb_devices: live.map_or_else(Vec::new, |host| {
-                host.usb_devices.iter().map(UsbDevice::from).collect()
+            listen_port: live.and_then(|host| host.listen_port),
+            discovered_devices: live.map_or_else(Vec::new, |host| {
+                host.discovered_devices.iter().map(Device::from).collect()
             }),
-            client: live
+            available_encoders: live.map_or_else(Vec::new, |host| {
+                host.available_encoders
+                    .iter()
+                    .copied()
+                    .map(Codec::from)
+                    .collect()
+            }),
+            device_presets: live.map_or_else(BTreeMap::new, |host| {
+                host.device_presets
+                    .iter()
+                    .map(|(key, preset)| (key.clone(), (*preset).into()))
+                    .collect()
+            }),
+            connected_client: live
                 .and_then(|host| host.connected_client.as_ref())
                 .map(Client::from),
-            pairing: live
+            pairing_request: live
                 .and_then(|host| host.pairing_request.as_ref())
                 .map(Pairing::from),
             trusted_devices: trusted.into_iter().map(hex::encode).collect(),
@@ -267,11 +279,13 @@ pub struct Snapshot {
     installing: bool,
     host_id: Option<String>,
     host_name: String,
-    addresses: Vec<String>,
-    port: Option<u16>,
-    usb_devices: Vec<UsbDevice>,
-    client: Option<Client>,
-    pairing: Option<Pairing>,
+    local_ipv4_addresses: Vec<String>,
+    listen_port: Option<u16>,
+    discovered_devices: Vec<Device>,
+    available_encoders: Vec<Codec>,
+    device_presets: BTreeMap<String, Preset>,
+    connected_client: Option<Client>,
+    pairing_request: Option<Pairing>,
     trusted_devices: Vec<String>,
     settings: Settings,
     vdd: Diagnostics,
@@ -280,28 +294,48 @@ pub struct Snapshot {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct UsbDevice {
-    serial: String,
-    model: Option<String>,
-    speed: &'static str,
-    adb_state: Option<String>,
+struct Device {
+    device_key: String,
+    name: String,
+    link: &'static str,
+    address: Option<String>,
+    max_width: u16,
+    max_height: u16,
+    max_refresh_hz: u16,
+    supported_codecs: Vec<Codec>,
+    trusted: bool,
+    connected: bool,
+    status_note: Option<String>,
 }
 
-impl From<&UsbAndroidDevice> for UsbDevice {
-    fn from(device: &UsbAndroidDevice) -> Self {
+impl From<&DiscoveredDevice> for Device {
+    fn from(device: &DiscoveredDevice) -> Self {
         Self {
-            serial: device.serial.clone(),
-            model: device
-                .product
-                .clone()
-                .or_else(|| device.manufacturer.clone()),
-            speed: match device.speed {
-                UsbSpeed::Usb3 => "USB 3.x",
-                UsbSpeed::Usb2 => "USB 2.0",
-                UsbSpeed::Unknown => "速率未知",
-            },
-            adb_state: device.adb_state.clone(),
+            device_key: device.device_id.clone(),
+            name: device.device_name.clone(),
+            link: link_name(device.link),
+            address: device.address.clone(),
+            max_width: device.max_width,
+            max_height: device.max_height,
+            max_refresh_hz: device.max_refresh_hz,
+            supported_codecs: device
+                .supported_codecs
+                .iter()
+                .copied()
+                .map(Codec::from)
+                .collect(),
+            trusted: device.trusted,
+            connected: device.connected,
+            status_note: device.status_note.clone(),
         }
+    }
+}
+
+fn link_name(link: LinkType) -> &'static str {
+    match link {
+        LinkType::Usb3 => "USB 3",
+        LinkType::Usb2 => "USB 2",
+        LinkType::Lan => "LAN",
     }
 }
 
@@ -310,7 +344,10 @@ impl From<&UsbAndroidDevice> for UsbDevice {
 struct Client {
     name: String,
     link: &'static str,
-    preset: Preset,
+    width: u16,
+    height: u16,
+    hz: u16,
+    codec: Codec,
     fps: f32,
     rtt_ms: f32,
     bitrate_kbps: u32,
@@ -320,17 +357,11 @@ impl From<&ConnectedClient> for Client {
     fn from(client: &ConnectedClient) -> Self {
         Self {
             name: client.device_name.clone(),
-            link: match client.link {
-                LinkType::Usb3 => "USB 3.x",
-                LinkType::Usb2 => "USB 2.0",
-                LinkType::Lan => "LAN",
-            },
-            preset: Preset {
-                width: client.width,
-                height: client.height,
-                hz: client.hz,
-                codec: client.codec.into(),
-            },
+            link: link_name(client.link),
+            width: client.width,
+            height: client.height,
+            hz: client.hz,
+            codec: client.codec.into(),
             fps: f32::from(client.rx_fps_x10) / 10.0,
             rtt_ms: client.rtt_us as f32 / 1_000.0,
             bitrate_kbps: client.bitrate_kbps,
@@ -344,6 +375,7 @@ struct Pairing {
     id: String,
     name: String,
     pin: String,
+    outbound: bool,
 }
 
 impl From<&PairingRequest> for Pairing {
@@ -352,6 +384,7 @@ impl From<&PairingRequest> for Pairing {
             id: request.request_id.to_string(),
             name: request.device_name.clone(),
             pin: request.pin.clone(),
+            outbound: request.outbound,
         }
     }
 }

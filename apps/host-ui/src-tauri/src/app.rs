@@ -9,7 +9,7 @@ use tauri::{
 
 use crate::{
     driver::{self, Diagnostics},
-    state::{trust_store, AppState, Codec, PanelLifecycle, Preset, Settings, Snapshot},
+    state::{trust_store, AppState, PanelLifecycle, Preset, Settings, Snapshot, TransportSettings},
 };
 
 const MAIN: &str = "main";
@@ -22,11 +22,10 @@ async fn get_snapshot(state: State<'_, AppState>) -> Result<Snapshot, String> {
 
 #[tauri::command]
 async fn start_service(
-    config: Settings,
+    config: TransportSettings,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    config.preset.validate()?;
     if !config.enable_lan && !config.enable_usb {
         return Err("请至少启用一种连接方式".into());
     }
@@ -40,7 +39,10 @@ async fn start_service(
     let snapshot = host.snapshot();
     service.diagnostics =
         Diagnostics::from_probe(snapshot.vdd_probe_info.as_ref(), snapshot.vdd_probe_error);
-    service.settings = config;
+    service.settings = Settings {
+        transport: config,
+        preset: snapshot.display_preset.into(),
+    };
     service.host = Some(host);
     service.notice = None;
     drop(service);
@@ -60,30 +62,36 @@ async fn stop_service(app: AppHandle, state: State<'_, AppState>) -> Result<(), 
 }
 
 #[tauri::command]
-async fn update_preset(
-    width: u16,
-    height: u16,
-    hz: u16,
-    codec: Codec,
-    app: AppHandle,
+async fn connect_device(
+    device_key: String,
+    preset: Preset,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
-    let preset = Preset {
-        width,
-        height,
-        hz,
-        codec,
-    };
-    preset.validate()?;
-    let mut service = state.lock().await;
-    if let Some(host) = service.running_host() {
-        host.update_display_preset(width, height, hz, codec.into())
-            .map_err(|error| format!("{error:#}"))?;
-    }
-    service.settings.preset = preset;
-    drop(service);
-    publish(&app).await;
-    Ok(())
+    // Pairing snapshots must be publishable while the connection waits for tablet approval.
+    let controller = state
+        .lock()
+        .await
+        .running_host()
+        .cloned()
+        .ok_or("服务未运行")?;
+    controller
+        .connect_device(device_key, preset.into())
+        .await
+        .map_err(|error| format!("连接失败：{error:#}"))
+}
+
+#[tauri::command]
+async fn apply_live_settings(preset: Preset, state: State<'_, AppState>) -> Result<(), String> {
+    let controller = state
+        .lock()
+        .await
+        .running_host()
+        .cloned()
+        .ok_or("服务未运行")?;
+    controller
+        .apply_live_settings(preset.into())
+        .await
+        .map_err(|error| format!("应用设置失败：{error:#}"))
 }
 
 #[tauri::command]
@@ -325,7 +333,8 @@ pub fn run() {
             get_snapshot,
             start_service,
             stop_service,
-            update_preset,
+            connect_device,
+            apply_live_settings,
             approve_pairing,
             revoke_trusted,
             disconnect_client,
