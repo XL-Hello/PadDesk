@@ -437,3 +437,115 @@ async fn mismatched_discovery_id_and_wrong_pin_fail_closed() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn large_idr_allows_cursor_control_and_input_before_completion() {
+    let endpoints = Endpoints::start();
+    let (host, client) = endpoints.connect().await;
+    host.trust_loopback_peer().unwrap();
+    client.trust_loopback_peer().unwrap();
+    let host_tx = host.sender();
+    let client_tx = client.sender();
+    let packets = VideoPacketizer::default()
+        .packetize_with_limit(
+            0,
+            0,
+            VideoFlags::IS_KEYFRAME,
+            &vec![0x65; 2 * 1024 * 1024],
+            0.05,
+            host_tx.max_video_datagram_bytes().unwrap(),
+        )
+        .unwrap();
+    let shard_count = packets.len();
+    let submission = host_tx.send_video_frame(packets).unwrap();
+    let movement = CursorMove {
+        seq: 1,
+        shape_id_low32: 1,
+        x_norm: 2,
+        y_norm: 3,
+        visible: 1,
+        flags: 0,
+    };
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        // Start the realtime traffic once receipt confirms the large IDR is in flight.
+        assert!(matches!(
+            client.receiver().recv_datagram().await.unwrap(),
+            Datagram::VideoShard(_)
+        ));
+        host_tx.send_cursor_move(movement).unwrap();
+        let cursor = async {
+            for _ in 1..shard_count {
+                if client.receiver().recv_datagram().await.unwrap()
+                    == Datagram::CursorMove(movement)
+                {
+                    return;
+                }
+            }
+            panic!("cursor was queued behind the full IDR");
+        };
+        let control = async {
+            let ping = ControlMessage::Ping(Ping {
+                seq: 5,
+                client_tx_us: 9,
+            });
+            client_tx.send_control(&ping, 0).await.unwrap();
+            assert_eq!(
+                host.receiver()
+                    .recv_control()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .decode()
+                    .unwrap(),
+                ping
+            );
+            let pong = ControlMessage::Pong(paddesk_protocol::Pong {
+                seq: 5,
+                client_tx_us: 9,
+                host_rx_us: 10,
+                host_tx_us: 11,
+            });
+            host_tx.send_control(&pong, 0).await.unwrap();
+            assert_eq!(
+                client
+                    .receiver()
+                    .recv_control()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .decode()
+                    .unwrap(),
+                pong
+            );
+        };
+        let input = async {
+            let key = ControlMessage::KeyEvent(KeyEvent {
+                seq: 3,
+                scancode: 0x1e,
+                flags: KeyEvent::DOWN,
+                reserved: 0,
+                modifiers: 0,
+            });
+            client_tx.send_input(&key, 0).await.unwrap();
+            assert_eq!(
+                host.receiver()
+                    .recv_input()
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .decode()
+                    .unwrap(),
+                key
+            );
+        };
+        tokio::time::timeout(Duration::from_millis(250), async {
+            tokio::join!(cursor, control, input);
+        })
+        .await
+        .expect("realtime lanes stalled behind the IDR");
+        submission.wait().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

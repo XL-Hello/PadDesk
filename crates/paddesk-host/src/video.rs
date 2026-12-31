@@ -19,12 +19,12 @@ use paddesk_capture::{
 use paddesk_codec::{
     EncodedFrame, EncoderConfig, GpuColorConverter, Nv12Surface, VideoEncoder, WmfHardwareEncoder,
 };
-use paddesk_display::VirtualDisplayHandle;
+use paddesk_display::{display_outputs, DisplayOutput, Orientation, RectI32, VirtualDisplayHandle};
 use paddesk_protocol::{
     CodecId, ControlMessage, CursorMove, CursorShapeUpdate, DisplayConfigReq, VideoFlags,
 };
 use paddesk_transport::{abr::AbrSettings, fec::VideoPacketizer, TransportError, TransportSender};
-use tokio::sync::{oneshot, watch, Notify};
+use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use windows::{
     core::Interface,
     Win32::{
@@ -77,7 +77,9 @@ impl Drop for Mta {
 }
 
 struct Shared {
-    frames: Mutex<VecDeque<(u32, EncodedFrame)>>,
+    frames: Mutex<FrameQueue>,
+    fec_worker: Arc<Semaphore>,
+    recovery_released: AtomicBool,
     ready: Notify,
     stopped: AtomicBool,
     paused: AtomicBool,
@@ -87,27 +89,62 @@ struct Shared {
     fec: AtomicU32,
 }
 
+#[derive(Default)]
+struct FrameQueue {
+    pending: Option<(u32, EncodedFrame)>,
+    awaiting_idr: bool,
+}
+
+impl FrameQueue {
+    /// Returns true when a new IDR request is needed.
+    fn push(&mut self, id: u32, frame: EncodedFrame) -> bool {
+        if frame.idr {
+            self.awaiting_idr = false;
+        } else if self.awaiting_idr {
+            return false;
+        } else if self.pending.is_some() {
+            // Any dropped delta can be a reference. Keep an already queued IDR,
+            // suppress dependent frames and coalesce a fresh keyframe request.
+            return self.discontinuity();
+        }
+        self.pending = Some((id, frame));
+        false
+    }
+
+    fn discontinuity(&mut self) -> bool {
+        if self.pending.as_ref().is_some_and(|(_, frame)| !frame.idr) {
+            self.pending = None;
+        }
+        !std::mem::replace(&mut self.awaiting_idr, true)
+    }
+}
+
 impl Shared {
     fn push(&self, id: u32, frame: EncodedFrame) {
-        let mut frames = self.frames.lock().unwrap();
-        if frames.len() == 2 {
-            if let Some(index) = frames.iter().position(|(_, old)| !old.idr) {
-                frames.remove(index);
-            } else if frame.idr {
-                frames.pop_front();
-            } else {
-                return;
-            }
+        if self.frames.lock().unwrap().push(id, frame) {
+            self.force_idr.store(true, Relaxed);
         }
-        frames.push_back((id, frame));
         self.ready.notify_one();
     }
+
+    fn discontinuity(&self) {
+        if self.frames.lock().unwrap().discontinuity() {
+            self.force_idr.store(true, Relaxed);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CaptureState {
+    Ready(RectI32),
+    Recovering,
 }
 
 pub struct Video {
     shared: Arc<Shared>,
     cursor: watch::Receiver<Option<CursorUpdate>>,
     done: watch::Receiver<Option<String>>,
+    pub capture_state: watch::Receiver<CaptureState>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -120,7 +157,9 @@ impl Video {
         bitrate: u32,
     ) -> Result<(Self, oneshot::Receiver<Result<()>>)> {
         let shared = Arc::new(Shared {
-            frames: Mutex::new(VecDeque::with_capacity(2)),
+            frames: Mutex::new(FrameQueue::default()),
+            fec_worker: Arc::new(Semaphore::new(1)),
+            recovery_released: AtomicBool::new(false),
             ready: Notify::new(),
             stopped: AtomicBool::new(false),
             paused: AtomicBool::new(false),
@@ -138,6 +177,8 @@ impl Video {
         let (ready, initialized) = oneshot::channel();
         let (cursor_send, cursor) = watch::channel(None);
         let (finished, done) = watch::channel(None);
+        let (capture_status, capture_state) =
+            watch::channel(CaptureState::Ready(handle.virtual_bounds));
         let worker_shared = shared.clone();
         let thread = thread::Builder::new()
             .name("paddesk-capture-encode".into())
@@ -148,15 +189,26 @@ impl Video {
                     unsafe {
                         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)?;
                     }
-                    let mut pipeline = match Pipeline::new(source, handle, config, codec) {
+                    let mut pipeline = match Pipeline::new(source, &handle, config, codec) {
                         Ok(pipeline) => pipeline,
                         Err(error) => {
                             let _ = ready.send(Err(error));
                             return Ok(());
                         }
                     };
+                    let output = if source == Source::Desktop {
+                        Some(capture_output(&handle)?)
+                    } else {
+                        None
+                    };
                     let _ = ready.send(Ok(()));
-                    let result = pipeline.encode(&worker_shared, &cursor_send, clock);
+                    let result = pipeline.encode(
+                        &worker_shared,
+                        &cursor_send,
+                        &capture_status,
+                        output.as_ref(),
+                        clock,
+                    );
                     pipeline.report();
                     result
                 })();
@@ -175,6 +227,7 @@ impl Video {
                 shared,
                 cursor,
                 done,
+                capture_state,
                 thread: Some(thread),
             },
             initialized,
@@ -186,12 +239,24 @@ impl Video {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.done.borrow().is_none()
+        self.done.has_changed().is_ok() && self.done.borrow().is_none()
+    }
+
+    pub async fn ended<T>(&self) -> Result<T> {
+        let mut done = self.done.clone();
+        loop {
+            if let Some(error) = &*done.borrow_and_update() {
+                anyhow::bail!("{error}");
+            }
+            done.changed()
+                .await
+                .context("video worker panicked or exited")?;
+        }
     }
 
     pub fn pause(&self) {
         self.shared.paused.store(true, SeqCst);
-        self.shared.frames.lock().unwrap().clear();
+        self.shared.frames.lock().unwrap().pending = None;
     }
 
     pub fn resume(&self) {
@@ -203,6 +268,10 @@ impl Video {
         }
     }
 
+    pub fn recovery_input_released(&self) {
+        self.shared.recovery_released.store(true, SeqCst);
+    }
+
     pub fn set_network(&self, settings: AbrSettings) {
         self.shared.bitrate.store(settings.bitrate_kbps, Relaxed);
         self.shared
@@ -212,9 +281,13 @@ impl Video {
 
     pub async fn send_frames(&self, sender: &TransportSender) -> Result<()> {
         let mut packetizer = VideoPacketizer::default();
+        let mut done = self.done.clone();
         loop {
+            if let Some(error) = &*done.borrow_and_update() {
+                anyhow::bail!("{error}");
+            }
             let notified = self.shared.ready.notified();
-            let frame = self.shared.frames.lock().unwrap().pop_front();
+            let frame = self.shared.frames.lock().unwrap().pending.take();
             if let Some((id, frame)) = frame {
                 let mut flags = VideoFlags::empty();
                 flags.set(VideoFlags::IS_KEYFRAME, frame.idr);
@@ -224,23 +297,39 @@ impl Video {
                     .max_video_datagram_bytes()
                     .context("peer has no QUIC datagram capacity")?;
                 let fec = f32::from_bits(self.shared.fec.load(Relaxed));
-                let packets = packetizer.packetize_with_limit(
-                    id,
-                    frame.capture_ts_us as u32,
-                    flags,
-                    &frame.annex_b,
-                    fec,
-                    max,
-                )?;
-                match sender.send_video_frame(packets) {
-                    Ok(_) | Err(TransportError::VideoDropped) => {}
+                let permit = self.shared.fec_worker.clone().acquire_owned().await?;
+                let transport = sender.clone();
+                let (worker, submission) = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    let packets = packetizer.packetize_with_limit(
+                        id,
+                        frame.capture_ts_us as u32,
+                        flags,
+                        &frame.annex_b,
+                        fec,
+                        max,
+                    );
+                    let submission = packets
+                        .map_err(TransportError::from)
+                        .and_then(|packets| transport.send_video_frame(packets));
+                    (packetizer, submission)
+                })
+                .await?;
+                packetizer = worker;
+                let result = match submission {
+                    Ok(submission) => submission.wait().await,
+                    Err(error) => Err(error),
+                };
+                match result {
+                    Ok(()) => {}
+                    Err(TransportError::VideoDropped) => self.shared.discontinuity(),
                     Err(error) => return Err(error.into()),
                 }
             } else {
-                if let Some(error) = &*self.done.borrow() {
-                    anyhow::bail!("{error}");
+                tokio::select! {
+                    change = done.changed() => change?,
+                    _ = notified => {}
                 }
-                notified.await;
             }
         }
     }
@@ -319,6 +408,69 @@ impl Drop for Video {
     }
 }
 
+fn retry_capture<T>(mut attempt: impl FnMut() -> Result<T>, stopped: &AtomicBool) -> Result<T> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        thread::sleep(Duration::from_millis(50));
+        anyhow::ensure!(!stopped.load(Relaxed), "capture recovery cancelled");
+        match attempt() {
+            Ok(value) => return Ok(value),
+            Err(error) if Instant::now() >= deadline => {
+                return Err(error).context("rebuilding DXGI/WMF pipeline");
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+fn resolve_capture_output<'a>(
+    original: &DisplayOutput,
+    outputs: &'a [DisplayOutput],
+) -> Result<&'a DisplayOutput> {
+    let mut matches = outputs.iter().filter(|output| {
+        output.handle.backend_id == original.handle.backend_id
+            && if !original.monitor_device_path.is_empty() {
+                output
+                    .monitor_device_path
+                    .eq_ignore_ascii_case(&original.monitor_device_path)
+            } else {
+                !original.adapter_device_path.is_empty()
+                    && output
+                        .adapter_device_path
+                        .eq_ignore_ascii_case(&original.adapter_device_path)
+            }
+    });
+    let output = matches
+        .next()
+        .context("capture display missing after DXGI access loss")?;
+    anyhow::ensure!(
+        matches.next().is_none(),
+        "capture display identity is ambiguous"
+    );
+    anyhow::ensure!(
+        output.orientation == Orientation::Landscape,
+        "capture output is rotated"
+    );
+    Ok(output)
+}
+
+fn capture_bounds(capture: &DesktopCapture) -> RectI32 {
+    let bounds = capture.bounds();
+    RectI32 {
+        left: bounds.left,
+        top: bounds.top,
+        width: bounds.right - bounds.left,
+        height: bounds.bottom - bounds.top,
+    }
+}
+
+fn capture_output(handle: &VirtualDisplayHandle) -> Result<DisplayOutput> {
+    display_outputs()?
+        .into_iter()
+        .find(|output| output.handle == *handle)
+        .context("capture display topology changed during startup")
+}
+
 enum Capture {
     Desktop(Box<DesktopCapture>),
     Synthetic(Pattern),
@@ -329,6 +481,8 @@ struct Pipeline {
     converter: GpuColorConverter,
     encoder: WmfHardwareEncoder,
     bitrate: u32,
+    config: EncoderConfig,
+    codec: CodecId,
     period: Duration,
     latencies: VecDeque<f64>,
     count: u32,
@@ -339,11 +493,11 @@ struct Pipeline {
 impl Pipeline {
     fn new(
         source: Source,
-        handle: VirtualDisplayHandle,
+        handle: &VirtualDisplayHandle,
         config: EncoderConfig,
         codec: CodecId,
     ) -> Result<Self> {
-        let (graphics, input, capture) = match source {
+        match source {
             Source::Desktop => {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 let capture = loop {
@@ -357,12 +511,11 @@ impl Pipeline {
                         Err(_) => thread::sleep(Duration::from_millis(50)),
                     }
                 };
-                let desc = capture.description().ModeDesc;
-                (
-                    capture.graphics().clone(),
-                    (desc.Width, desc.Height),
-                    Capture::Desktop(Box::new(capture)),
-                )
+                anyhow::ensure!(
+                    capture_bounds(&capture) == handle.virtual_bounds,
+                    "DXGI/CCD bounds differ during capture startup"
+                );
+                Self::desktop(capture, config, codec)
             }
             Source::Synthetic => {
                 let mut adapters = adapters()?
@@ -385,6 +538,7 @@ impl Pipeline {
                             graphics,
                             config.size,
                             config,
+                            codec,
                             encoder,
                         )
                     })();
@@ -393,11 +547,27 @@ impl Pipeline {
                         Err(error) => last_error = Some(error),
                     }
                 }
-                return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DXGI adapter")));
+                Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no DXGI adapter")))
             }
-        };
+        }
+    }
+
+    fn desktop(capture: DesktopCapture, config: EncoderConfig, codec: CodecId) -> Result<Self> {
+        let desc = capture.description();
+        anyhow::ensure!(
+            desc.Rotation == DXGI_MODE_ROTATION_IDENTITY,
+            "DXGI output is rotated"
+        );
+        let graphics = capture.graphics().clone();
         let encoder = WmfHardwareEncoder::new(graphics.clone(), codec, config)?;
-        Self::with_encoder(capture, graphics, input, config, encoder)
+        Self::with_encoder(
+            Capture::Desktop(Box::new(capture)),
+            graphics,
+            (desc.ModeDesc.Width, desc.ModeDesc.Height),
+            config,
+            codec,
+            encoder,
+        )
     }
 
     fn with_encoder(
@@ -405,6 +575,7 @@ impl Pipeline {
         graphics: GraphicsDevice,
         input: (u32, u32),
         config: EncoderConfig,
+        codec: CodecId,
         encoder: WmfHardwareEncoder,
     ) -> Result<Self> {
         println!("hardware encoder {}", encoder.name());
@@ -414,6 +585,8 @@ impl Pipeline {
             converter,
             encoder,
             bitrate: config.bitrate_kbps,
+            config,
+            codec,
             period: Duration::from_secs_f64(1. / f64::from(config.fps)),
             latencies: VecDeque::with_capacity(256),
             count: 0,
@@ -426,6 +599,8 @@ impl Pipeline {
         &mut self,
         shared: &Shared,
         cursor: &watch::Sender<Option<CursorUpdate>>,
+        capture_status: &watch::Sender<CaptureState>,
+        output: Option<&DisplayOutput>,
         clock: Clock,
     ) -> Result<()> {
         let mut next_frame = Instant::now();
@@ -445,7 +620,7 @@ impl Pipeline {
             let current_generation = shared.generation.load(SeqCst);
             if generation != current_generation {
                 generation = current_generation;
-                shared.frames.lock().unwrap().clear();
+                *shared.frames.lock().unwrap() = FrameQueue::default();
                 pending = None;
                 require_idr = true;
                 shared.force_idr.store(true, Relaxed);
@@ -503,10 +678,28 @@ impl Pipeline {
                     CaptureEvent::AccessLost => {
                         last_texture = None;
                         latest = None;
-                        capture
-                            .recreate()
-                            .context("recreating desktop duplication")?;
-                        self.encoder.force_keyframe();
+                        pending = None;
+                        shared.recovery_released.store(false, SeqCst);
+                        *shared.frames.lock().unwrap() = FrameQueue::default();
+                        cursor.send_replace(None);
+                        capture_status.send_replace(CaptureState::Recovering);
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !shared.recovery_released.load(SeqCst) {
+                            if shared.stopped.load(Relaxed) {
+                                return Ok(());
+                            }
+                            anyhow::ensure!(
+                                Instant::now() < deadline,
+                                "timed out releasing input for DXGI recovery"
+                            );
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        let bounds = self
+                            .recover(output.context("missing capture display identity")?, shared)?;
+                        capture_status.send_replace(CaptureState::Ready(bounds));
+                        require_idr = true;
+                        shared.force_idr.store(true, Relaxed);
+                        continue;
                     }
                     CaptureEvent::Idle => {}
                 },
@@ -583,6 +776,31 @@ impl Pipeline {
             thread::sleep(Duration::from_micros(500));
         }
         Ok(())
+    }
+
+    fn recover(&mut self, original: &DisplayOutput, shared: &Shared) -> Result<RectI32> {
+        let (mut pipeline, bounds) = retry_capture(
+            || {
+                let outputs = display_outputs()?;
+                let output = resolve_capture_output(original, &outputs)?;
+                let config = EncoderConfig {
+                    bitrate_kbps: shared.bitrate.load(Relaxed),
+                    ..self.config
+                };
+                let capture = DesktopCapture::for_display_name(&output.handle.gdi_device_name)?;
+                anyhow::ensure!(
+                    capture_bounds(&capture) == output.handle.virtual_bounds,
+                    "DXGI/CCD bounds differ after recovery"
+                );
+                let pipeline = Self::desktop(capture, config, self.codec)?;
+                Ok((pipeline, output.handle.virtual_bounds))
+            },
+            &shared.stopped,
+        )?;
+        self.report();
+        pipeline.count = self.count;
+        *self = pipeline;
+        Ok(bounds)
     }
 
     fn report(&mut self) {
@@ -694,4 +912,89 @@ fn synthetic_cursor() -> Arc<CursorShape> {
         xor_mask: None,
         id: 1,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_access_loss_retries_and_uses_fresh_bounds_for_the_same_display() {
+        let mut output = DisplayOutput {
+            handle: VirtualDisplayHandle {
+                backend_id: "mtt-vdd".into(),
+                adapter_luid: (1, 1),
+                target_id: 1,
+                gdi_device_name: "DISPLAY2".into(),
+                virtual_bounds: RectI32 {
+                    left: -640,
+                    top: 0,
+                    width: 640,
+                    height: 400,
+                },
+            },
+            friendly_name: String::new(),
+            monitor_device_path: "monitor-path".into(),
+            adapter_device_path: "adapter-path".into(),
+            primary: false,
+            physical: false,
+            refresh_hz: (60, 1),
+            orientation: Orientation::Landscape,
+        };
+        let original = output.clone();
+        output.handle.target_id = 7;
+        output.handle.virtual_bounds.left = 1920;
+        output.handle.virtual_bounds.top = -600;
+        output.handle.virtual_bounds.width = 800;
+        let outputs = [output];
+        let mut attempts = 0;
+        let start = Instant::now();
+        let recovered = retry_capture(
+            || {
+                attempts += 1;
+                anyhow::ensure!(attempts == 2, "DXGI access lost during the first reopen");
+                resolve_capture_output(&original, &outputs)
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(attempts, 2);
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        assert_eq!(recovered.handle.target_id, 7);
+        assert_eq!(
+            recovered.handle.virtual_bounds,
+            RectI32 {
+                left: 1920,
+                top: -600,
+                width: 800,
+                height: 400
+            }
+        );
+        let mut rotated = outputs;
+        rotated[0].orientation = Orientation::Portrait;
+        assert!(resolve_capture_output(&original, &rotated).is_err());
+    }
+
+    #[test]
+    fn encoder_queue_drop_suppresses_dependent_frames_and_requests_one_idr() {
+        let frame = |idr| EncodedFrame {
+            codec: CodecId::H264,
+            annex_b: Vec::new(),
+            capture_ts_us: 0,
+            idr,
+            static_sharp: false,
+            encode_latency: Duration::ZERO,
+        };
+        let mut queue = FrameQueue::default();
+        assert!(!queue.push(0, frame(true)));
+        assert!(queue.push(1, frame(false)));
+        assert!(!queue.push(2, frame(false)));
+        assert_eq!(queue.pending.take().unwrap().0, 0);
+        assert!(!queue.push(3, frame(true)));
+        assert_eq!(queue.pending.take().unwrap().0, 3);
+        assert!(!queue.awaiting_idr);
+        assert!(!queue.push(4, frame(false)));
+        assert!(queue.push(5, frame(false)));
+        assert!(queue.pending.is_none());
+    }
 }

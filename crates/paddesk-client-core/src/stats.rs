@@ -9,6 +9,7 @@ pub struct HudStats {
     pub rtt_ms: f64,
     pub loss_percent: f64,
     pub fec_recovered: u64,
+    pub dropped_datagrams: u64,
     pub bitrate_kbps: u32,
     pub decode_ms: f64,
     pub present_ms: f64,
@@ -24,6 +25,7 @@ impl HudStats {
             rtt_ms: 0.,
             loss_percent: 0.,
             fec_recovered: 0,
+            dropped_datagrams: 0,
             bitrate_kbps: 0,
             decode_ms: 0.,
             present_ms: 0.,
@@ -39,6 +41,7 @@ pub(super) struct Stats {
     rx: u32,
     bytes: u64,
     lost: u32,
+    dropped_datagrams: u64,
     total_fec: u64,
     fec: u16,
     last_frame: Option<u32>,
@@ -79,15 +82,36 @@ impl Stats {
                 self.lost = self.lost.saturating_add(gap.saturating_sub(1));
             }
         }
-        let host_now = (receive_us as i64 + self.clock_offset?) as u32;
+        let host_now = (i128::from(receive_us) + i128::from(self.clock_offset?)) as u32;
         let delay = host_now.wrapping_sub(frame.capture_ts_us) as i32;
         Some(delay.max(0) as u64)
     }
 
+    pub fn drop_datagram(&mut self) {
+        self.dropped_datagrams = self.dropped_datagrams.saturating_add(1);
+    }
+
     pub fn pong(&mut self, pong: Pong, now: u64) {
-        let roundtrip = now.saturating_sub(pong.client_tx_us);
-        let host_time = pong.host_tx_us.saturating_sub(pong.host_rx_us);
-        let rtt = roundtrip.saturating_sub(host_time).min(u64::from(u32::MAX)) as u32;
+        let (Some(roundtrip), Some(host_time)) = (
+            now.checked_sub(pong.client_tx_us),
+            pong.host_tx_us.checked_sub(pong.host_rx_us),
+        ) else {
+            return;
+        };
+        let Some(rtt) = roundtrip
+            .checked_sub(host_time)
+            .and_then(|rtt| u32::try_from(rtt).ok())
+        else {
+            return;
+        };
+        let Ok(offset) = i64::try_from(
+            (i128::from(pong.host_rx_us) - i128::from(pong.client_tx_us)
+                + i128::from(pong.host_tx_us)
+                - i128::from(now))
+                / 2,
+        ) else {
+            return;
+        };
         if self.clock_offset.is_some() {
             self.jitter =
                 ((15 * u64::from(self.jitter) + u64::from(rtt.abs_diff(self.rtt))) / 16) as u32;
@@ -95,12 +119,7 @@ impl Stats {
         self.rtt = rtt;
         if self.clock_offset.is_none() || rtt <= self.best_rtt {
             self.best_rtt = rtt;
-            self.clock_offset = Some(
-                ((i128::from(pong.host_rx_us) - i128::from(pong.client_tx_us)
-                    + i128::from(pong.host_tx_us)
-                    - i128::from(now))
-                    / 2) as i64,
-            );
+            self.clock_offset = Some(offset);
         }
     }
 
@@ -123,6 +142,7 @@ impl Stats {
             100. * f64::from(self.lost) / (u64::from(self.rx) + u64::from(self.lost)).max(1) as f64;
         hud.bitrate_kbps = ((self.bytes as f64 * 0.008) / secs) as u32;
         hud.fec_recovered = self.total_fec;
+        hud.dropped_datagrams = self.dropped_datagrams;
         hud.rtt_ms = f64::from(self.rtt) / 1000.;
         hud.clock_offset_us = self.clock_offset;
         let decode = self.decode.take();
@@ -151,6 +171,23 @@ impl Stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_reversed_and_out_of_range_clock_samples() {
+        let mut stats = Stats::default();
+        for (rx, tx) in [(100, 99), (1, 100), (u64::MAX, u64::MAX)] {
+            stats.pong(
+                Pong {
+                    seq: 0,
+                    client_tx_us: 0,
+                    host_rx_us: rx,
+                    host_tx_us: tx,
+                },
+                20,
+            );
+            assert_eq!(stats.clock_offset, None);
+        }
+    }
 
     #[test]
     fn aggregates_video_clock_and_render_samples() {

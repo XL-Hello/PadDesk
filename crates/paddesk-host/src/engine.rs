@@ -1,4 +1,4 @@
-use std::{io::Write, path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{cell::Cell, io::Write, net::IpAddr, path::PathBuf, sync::Arc, thread, time::Duration};
 
 use anyhow::{bail, ensure, Context, Result};
 use crossbeam_channel as channel;
@@ -7,13 +7,13 @@ use paddesk_input::{MouseKeyboardInjector, TouchInjector};
 use paddesk_protocol::*;
 use paddesk_transport::{
     abr::{AbrController, AbrLink},
-    discovery::{Advertisement, MdnsAdvertiser},
+    discovery::{Advertisement, BroadcastAdvertiser, MdnsAdvertiser},
     identity::{DeviceId, Identity, TrustStore},
     quic::QuicTransport,
     ReceivedMessage, TransportSession,
 };
 use tokio::{
-    sync::oneshot,
+    sync::{oneshot, watch},
     time::{self, Instant},
 };
 use windows::Win32::{
@@ -22,7 +22,7 @@ use windows::Win32::{
 };
 
 use crate::{
-    video::{Clock, Video},
+    video::{CaptureState, Clock, Video},
     Args, Backend, Source,
 };
 
@@ -63,6 +63,7 @@ impl Display {
             println!("display reclaimed");
             std::io::stdout().flush()?;
         }
+        self.backend.reclaim_pending()?;
         Ok(())
     }
 }
@@ -153,6 +154,16 @@ pub async fn run(args: Args) -> Result<()> {
             }
         }
     };
+    let broadcaster = match args.bind.ip() {
+        IpAddr::V4(ip) if !ip.is_loopback() => match BroadcastAdvertiser::bind(ip, &advert).await {
+            Ok(advertiser) => Some(advertiser),
+            Err(error) => {
+                eprintln!("UDP discovery unavailable: {error}");
+                None
+            }
+        },
+        _ => None,
+    };
     let mirror = PhysicalMirrorBackend::default();
     let backend: Box<dyn VirtualDisplayBackend> = match args.backend {
         Backend::Vdd => Box::new(VddBackend::default()),
@@ -176,8 +187,17 @@ pub async fn run(args: Args) -> Result<()> {
     println!("listening {listening}");
     std::io::stdout().flush()?;
     let operation = serve(&args, &transport, &identity, &name, &clock, &mut display);
+    let announce = async {
+        if let Some(advertiser) = broadcaster {
+            if let Err(error) = advertiser.run().await {
+                eprintln!("UDP discovery stopped: {error}");
+            }
+        }
+        std::future::pending::<()>().await;
+    };
     let result = tokio::select! {
         result = operation => result,
+        _ = announce => unreachable!("discovery lifetime is bound to host"),
         signal = tokio::signal::ctrl_c() => signal.map_err(Into::into),
     };
     let reclaim = display.reclaim();
@@ -230,13 +250,23 @@ async fn serve(
             video.pause();
         }
         session.close();
-        if let Err(error) = outcome {
-            eprintln!("session ended: {error:#}");
+        let policy = outcome?;
+        if policy == ReclaimPolicy::ReclaimNow || display.active.is_none() {
+            // Attach may have published a marker before failing. Retry while
+            // this host still owns it, including when active was never set.
+            let mut result = display.reclaim();
+            for _ in 0..3 {
+                if result.is_ok() {
+                    break;
+                }
+                time::sleep(Duration::from_millis(50)).await;
+                result = display.reclaim();
+            }
+            result?;
+            grace = None;
+        } else {
+            grace = Some(Instant::now() + Duration::from_secs(args.grace_secs));
         }
-        grace = display
-            .active
-            .as_ref()
-            .map(|_| Instant::now() + Duration::from_secs(args.grace_secs));
     }
 }
 
@@ -338,18 +368,15 @@ fn validate_mode(args: &Args, mode: &DisplayConfigReq) -> Result<DisplayModeSpec
             && (1..=args.hz).contains(&mode.refresh_hz),
         "requested mode is outside host limits or not even-sized"
     );
-    let orientation = match mode.orientation {
-        0 => Orientation::Landscape,
-        1 => Orientation::Portrait,
-        2 => Orientation::Flipped,
-        3 => Orientation::PortraitFlipped,
-        _ => bail!("invalid orientation"),
-    };
+    ensure!(
+        mode.orientation == 0,
+        "Only Landscape is supported until GPU rotation is implemented"
+    );
     Ok(DisplayModeSpec {
         width: mode.width.into(),
         height: mode.height.into(),
         refresh_hz: mode.refresh_hz.into(),
-        orientation,
+        orientation: Orientation::Landscape,
         scale_percent: 100,
     })
 }
@@ -360,14 +387,13 @@ async fn stream(
     display: &mut Display,
     session: &TransportSession,
     mode: DisplayConfigReq,
-) -> Result<()> {
+) -> Result<ReclaimPolicy> {
     let sender = session.sender();
     let mut abr = AbrController::new(AbrLink::Lan, mode.target_bitrate_kbps);
     let prepared = async {
         let handle = display
             .attach(session.peer_id(), validate_mode(args, &mode)?)?
             .clone();
-        let mut injector = InputWorker::start(handle.virtual_bounds, args.dry_run_input)?;
         let ready = if display
             .video
             .as_ref()
@@ -395,16 +421,25 @@ async fn stream(
                     .await
                     .context("video thread stopped during initialization")??;
             }
-            (&mut injector.ready)
-                .await
-                .context("input thread stopped during initialization")??;
             Ok::<_, anyhow::Error>(())
         })
         .await??;
+        let (_, video) = display.video.as_ref().context("video worker unavailable")?;
+        let mut capture = video.capture_state.clone();
+        let state = *capture.borrow_and_update();
+        let injector = if let CaptureState::Ready(bounds) = state {
+            let mut input = InputWorker::start(bounds, args.dry_run_input, capture)?;
+            (&mut input.ready)
+                .await
+                .context("input thread stopped during initialization")?;
+            Some(input)
+        } else {
+            None
+        };
         Ok::<_, anyhow::Error>(injector)
     }
     .await;
-    sender
+    if let Err(error) = sender
         .send_control(
             &ControlMessage::DisplayConfigAck(DisplayConfigAck {
                 ok: prepared.is_ok(),
@@ -417,20 +452,62 @@ async fn stream(
             }),
             0,
         )
-        .await?;
+        .await
+    {
+        eprintln!("display configuration ACK: {error}");
+        return Ok(ReclaimPolicy::ReclaimNow);
+    }
     if prepared.is_err() {
         // Allow the reliable rejection to reach the peer before closing QUIC.
         let _ = time::timeout(Duration::from_secs(1), recv(session)).await;
     }
-    let mut input = prepared?;
+    let mut input = match prepared {
+        Ok(input) => input,
+        Err(error) => {
+            eprintln!("session preparation: {error:#}");
+            return Ok(ReclaimPolicy::ReclaimNow);
+        }
+    };
     let (_, video) = display.video.as_ref().context("video worker unavailable")?;
-    tokio::select! {
+    let heartbeat = Cell::new(Instant::now());
+    let mut release_error = None;
+    let outcome = tokio::select! {
         biased;
-        result = &mut input.done => result.context("input thread stopped")?,
-        result = control(session, clock, &mut abr, video) => result,
-        result = receive_input(session, &input.messages, video) => result,
-        result = video.send_frames(&sender) => result,
-        result = video.send_cursor(&sender) => result,
+        result = watch_heartbeat(&heartbeat) => result,
+        result = control(session, clock, &mut abr, video, &heartbeat) => result,
+        result = receive_input(session, &mut input, video, &heartbeat, args.dry_run_input, &mut release_error) => result,
+        result = video.ended() => result,
+        result = video.send_frames(&sender) => result.map(|()| ReclaimPolicy::GracePeriod),
+        result = video.send_cursor(&sender) => result.map(|()| ReclaimPolicy::GracePeriod),
+    };
+    if let Some(input) = input.take() {
+        if let Err(error) = input.finish().release {
+            release_error = Some(error);
+        }
+    }
+    if let Some(error) = release_error {
+        return Err(error)
+            .context("input release exhausted retries; host stopped accepting new sessions");
+    }
+    let mut policy = outcome.unwrap_or_else(|error| {
+        eprintln!("session ended: {error:#}");
+        ReclaimPolicy::GracePeriod
+    });
+    if !video.is_alive() || matches!(*video.capture_state.borrow(), CaptureState::Recovering) {
+        policy = ReclaimPolicy::ReclaimNow;
+    }
+    Ok(policy)
+}
+
+const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn watch_heartbeat(heartbeat: &Cell<Instant>) -> Result<ReclaimPolicy> {
+    loop {
+        time::sleep_until(heartbeat.get() + HEARTBEAT_TIMEOUT).await;
+        ensure!(
+            Instant::now() < heartbeat.get() + HEARTBEAT_TIMEOUT,
+            "application heartbeat timed out after 2 seconds"
+        );
     }
 }
 
@@ -439,10 +516,12 @@ async fn control(
     clock: &Clock,
     abr: &mut AbrController,
     video: &Video,
-) -> Result<()> {
+    heartbeat: &Cell<Instant>,
+) -> Result<ReclaimPolicy> {
     let sender = session.sender();
     loop {
         let frame = recv(session).await?;
+        heartbeat.set(Instant::now());
         let now = clock.micros()?;
         match frame.decode()? {
             ControlMessage::Ping(ping) => {
@@ -466,8 +545,8 @@ async fn control(
                 }
             }
             ControlMessage::SessionControl(SessionControl {
-                action: SessionAction::Disconnect(_),
-            }) => return Ok(()),
+                action: SessionAction::Disconnect(policy),
+            }) => return Ok(policy),
             _ => {}
         }
     }
@@ -481,10 +560,51 @@ enum Input {
 
 async fn receive_input(
     session: &TransportSession,
-    input: &channel::Sender<Input>,
+    worker: &mut Option<InputWorker>,
     video: &Video,
-) -> Result<()> {
-    while let Some(frame) = session.receiver().recv_input().await? {
+    heartbeat: &Cell<Instant>,
+    dry: bool,
+    release_error: &mut Option<anyhow::Error>,
+) -> Result<ReclaimPolicy> {
+    let mut capture = video.capture_state.clone();
+    loop {
+        let state = *capture.borrow_and_update();
+        match state {
+            CaptureState::Recovering => {
+                if let Some(current) = worker.take() {
+                    let exit = current.finish();
+                    if let Err(error) = exit.release {
+                        *release_error = Some(error);
+                        bail!("input release failed during DXGI recovery");
+                    }
+                    exit.injection?;
+                }
+                video.recovery_input_released();
+            }
+            CaptureState::Ready(bounds) if worker.is_none() => {
+                let mut input = InputWorker::start(bounds, dry, capture.clone())?;
+                (&mut input.ready)
+                    .await
+                    .context("input worker did not restart")?;
+                *worker = Some(input);
+            }
+            CaptureState::Ready(_) => {}
+        }
+        let frame = tokio::select! {
+            biased;
+            result = capture.changed() => { result?; continue; }
+            _ = async { worker.as_mut().unwrap().alive.changed().await }, if worker.is_some() => {
+                let exit = worker.take().unwrap().finish();
+                *release_error = exit.release.err();
+                exit.injection?;
+                bail!("input worker stopped");
+            }
+            frame = session.receiver().recv_input() => frame?,
+        };
+        let Some(frame) = frame else {
+            return Ok(ReclaimPolicy::GracePeriod);
+        };
+        heartbeat.set(Instant::now());
         let event = match frame.decode()? {
             ControlMessage::MouseEvent(event) => Input::Mouse(event),
             ControlMessage::TouchFrame(event) => Input::Touch(event),
@@ -495,48 +615,79 @@ async fn receive_input(
             }
             _ => continue,
         };
-        input
-            .try_send(event)
-            .context("input queue full or worker closed")?;
+        if let Some(worker) = worker
+            .as_ref()
+            .filter(|_| !capture.has_changed().unwrap_or(true))
+        {
+            worker
+                .messages
+                .try_send(event)
+                .context("input queue full or worker closed")?;
+        }
     }
-    Ok(())
+}
+
+struct InputExit {
+    injection: Result<()>,
+    release: Result<()>,
 }
 
 struct InputWorker {
     messages: channel::Sender<Input>,
     stop: channel::Sender<()>,
-    thread: Option<thread::JoinHandle<()>>,
-    ready: oneshot::Receiver<Result<()>>,
-    done: oneshot::Receiver<Result<()>>,
+    thread: Option<thread::JoinHandle<InputExit>>,
+    ready: oneshot::Receiver<()>,
+    alive: watch::Receiver<()>,
 }
 
 impl InputWorker {
-    fn start(bounds: RectI32, dry: bool) -> Result<Self> {
+    fn start(bounds: RectI32, dry: bool, capture: watch::Receiver<CaptureState>) -> Result<Self> {
         let (messages, events) = channel::bounded(128);
         let (stop, shutdown) = channel::bounded(1);
         let (ready, initialized) = oneshot::channel();
-        let (done, finished) = oneshot::channel();
+        let (alive, finished) = watch::channel(());
         let thread = thread::Builder::new()
             .name("paddesk-input".into())
             .spawn(move || {
-                let result = inject(bounds, dry, events, shutdown, ready);
-                let _ = done.send(result);
+                let exit = inject(bounds, dry, events, shutdown, ready, capture);
+                drop(alive);
+                exit
             })?;
         Ok(Self {
             messages,
             stop,
             thread: Some(thread),
             ready: initialized,
-            done: finished,
+            alive: finished,
         })
+    }
+
+    fn finish(mut self) -> InputExit {
+        self.join()
+    }
+
+    fn join(&mut self) -> InputExit {
+        let _ = self.stop.try_send(());
+        self.thread.take().map_or(
+            InputExit {
+                injection: Ok(()),
+                release: Ok(()),
+            },
+            |thread| {
+                thread.join().unwrap_or_else(|_| InputExit {
+                    injection: Err(anyhow::anyhow!("input worker panicked")),
+                    release: Err(anyhow::anyhow!("input state after worker panic is unknown")),
+                })
+            },
+        )
     }
 }
 
 impl Drop for InputWorker {
     fn drop(&mut self) {
-        let _ = self.stop.try_send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        let exit = self.join();
+        if let Err(error) = exit.release {
+            eprintln!("input release: {error:#}");
         }
     }
 }
@@ -546,23 +697,29 @@ fn inject(
     dry: bool,
     events: channel::Receiver<Input>,
     stop: channel::Receiver<()>,
-    ready: oneshot::Sender<Result<()>>,
-) -> Result<()> {
-    // SAFETY: the pseudo-handle refers to this live thread and needs no close.
-    unsafe {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST)?;
-    }
-    let mut touch = if dry {
-        None
-    } else {
-        Some(TouchInjector::new(bounds)?)
+    ready: oneshot::Sender<()>,
+    capture: watch::Receiver<CaptureState>,
+) -> InputExit {
+    let initialized = (|| {
+        // SAFETY: the pseudo-handle refers to this live thread and needs no close.
+        unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST)?;
+        }
+        let touch = (!dry).then(|| TouchInjector::new(bounds)).transpose()?;
+        Ok::<_, anyhow::Error>(touch)
+    })();
+    let mut touch = match initialized {
+        Ok(touch) => touch,
+        Err(error) => {
+            eprintln!("initializing input: {error:#}");
+            return InputExit {
+                injection: Err(error),
+                release: Ok(()),
+            };
+        }
     };
-    let mut mouse = if dry {
-        None
-    } else {
-        Some(MouseKeyboardInjector::new(bounds))
-    };
-    let _ = ready.send(Ok(()));
+    let mut mouse = (!dry).then(|| MouseKeyboardInjector::new(bounds));
+    let _ = ready.send(());
     let mut total = 0;
     let result = (|| -> Result<()> {
         loop {
@@ -570,6 +727,11 @@ fn inject(
                 recv(stop) -> _ => break,
                 recv(events) -> event => event?,
             };
+            if capture.has_changed().unwrap_or(true) {
+                // The recovery worker may have invalidated these bounds
+                // since the session task queued the event.
+                continue;
+            }
             total += 1;
             match event {
                 Input::Touch(event) => {
@@ -591,19 +753,191 @@ fn inject(
         }
         Ok(())
     })();
-    let touch_result = touch
-        .as_mut()
-        .map(TouchInjector::release_all_active)
-        .transpose();
-    let mouse_result = mouse
-        .as_mut()
-        .map(MouseKeyboardInjector::release_all_active)
-        .transpose();
+    let release = retry_release(|| {
+        let touch_result = touch
+            .as_mut()
+            .map(TouchInjector::release_all_active)
+            .transpose();
+        let mouse_result = mouse
+            .as_mut()
+            .map(MouseKeyboardInjector::release_all_active)
+            .transpose();
+        match (touch_result, mouse_result) {
+            (Ok(_), Ok(_)) => Ok(()),
+            (Err(touch), Err(mouse)) => bail!("touch: {touch}; mouse/keyboard: {mouse}"),
+            (Err(error), _) => Err(error).context("releasing touch contacts"),
+            (_, Err(error)) => Err(error).context("releasing mouse buttons and keys"),
+        }
+    });
     if dry {
         println!("dry-run input events={total}");
     }
-    result?;
-    touch_result?;
-    mouse_result?;
-    Ok(())
+    if let Err(error) = &result {
+        eprintln!("input injection: {error:#}");
+    }
+    InputExit {
+        injection: result,
+        release,
+    }
+}
+
+fn retry_release(mut release: impl FnMut() -> Result<()>) -> Result<()> {
+    for delay in [10, 20, 40, 80, 100] {
+        match release() {
+            Ok(()) => return Ok(()),
+            Err(error) => eprintln!("input release will retry: {error:#}"),
+        }
+        thread::sleep(Duration::from_millis(delay));
+    }
+    release()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn display_mode_explicitly_rejects_every_non_landscape_orientation() {
+        let args = Args::parse_from(["paddesk-host"]);
+        let mut mode = DisplayConfigReq {
+            width: 640,
+            height: 400,
+            refresh_hz: 60,
+            orientation: 0,
+            codec: args.codec.into(),
+            quality_preset: QualityPreset::SharpOffice,
+            target_bitrate_kbps: 12_000,
+        };
+        assert_eq!(
+            validate_mode(&args, &mode).unwrap().orientation,
+            Orientation::Landscape
+        );
+        for orientation in [1, 2, 3, 255] {
+            mode.orientation = orientation;
+            assert!(validate_mode(&args, &mode)
+                .unwrap_err()
+                .to_string()
+                .contains("Only Landscape"));
+        }
+    }
+
+    #[tokio::test]
+    async fn silent_quic_peer_releases_input_at_application_timeout() {
+        use paddesk_transport::{quic::QuicAddress, Transport};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let args = Args::parse_from([
+            "paddesk-host",
+            "--backend",
+            "mirror",
+            "--source",
+            "synthetic",
+            "--dry-run-input",
+        ]);
+        let bind = "127.0.0.1:0".parse().unwrap();
+        let host_id = Arc::new(Identity::load_or_create(scratch.path().join("host.toml")).unwrap());
+        let client_id =
+            Arc::new(Identity::load_or_create(scratch.path().join("client.toml")).unwrap());
+        let host = QuicTransport::listen(
+            bind,
+            host_id,
+            TrustStore::new(scratch.path().join("host-trust.toml")),
+        )
+        .unwrap();
+        let client = QuicTransport::client(
+            bind,
+            client_id,
+            TrustStore::new(scratch.path().join("client-trust.toml")),
+        )
+        .unwrap();
+        let address = QuicAddress {
+            addr: host.local_addr().unwrap(),
+            expected_id: None,
+        };
+        let (host, client) = tokio::join!(host.accept(), client.connect(address));
+        let (host, client) = (host.unwrap(), client.unwrap());
+        host.trust_loopback_peer().unwrap();
+        client.trust_loopback_peer().unwrap();
+        // The client opens the control stream and keeps QUIC alive without
+        // sending any application-level control traffic after the setup probe.
+        client
+            .sender()
+            .send_control(
+                &ControlMessage::Ping(Ping {
+                    seq: 1,
+                    client_tx_us: 1,
+                }),
+                0,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            recv(&host).await.unwrap().decode().unwrap(),
+            ControlMessage::Ping(_)
+        ));
+        let clock = Clock::new().unwrap();
+        let mut display = Display {
+            backend: Box::new(SyntheticMirror),
+            active: None,
+            video: None,
+        };
+        let mode = DisplayConfigReq {
+            width: 640,
+            height: 400,
+            refresh_hz: 60,
+            orientation: 0,
+            codec: CodecId::H264,
+            quality_preset: QualityPreset::SharpOffice,
+            target_bitrate_kbps: 4000,
+        };
+        let client_probe = async {
+            let ack = recv(&client).await.unwrap();
+            assert!(
+                matches!(ack.decode().unwrap(), ControlMessage::DisplayConfigAck(ack) if ack.ok)
+            );
+            client
+                .sender()
+                .send_input(
+                    &ControlMessage::KeyEvent(KeyEvent {
+                        seq: 1,
+                        scancode: 0x1e,
+                        flags: KeyEvent::DOWN,
+                        reserved: 0,
+                        modifiers: 0,
+                    }),
+                    0,
+                )
+                .await
+                .unwrap();
+            Instant::now()
+        };
+        let (outcome, start) = time::timeout(Duration::from_secs(12), async {
+            tokio::join!(
+                stream(&args, &clock, &mut display, &host, mode),
+                client_probe
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap(), ReclaimPolicy::GracePeriod);
+        assert!((Duration::from_millis(1850)..Duration::from_secs(3)).contains(&start.elapsed()));
+        assert!(time::timeout(Duration::from_millis(50), client.closed())
+            .await
+            .is_err());
+        assert!(display.active.is_some());
+        display.reclaim().unwrap();
+    }
+
+    #[test]
+    fn transient_release_failure_retries_the_same_injector() {
+        let mut attempts = 0;
+        retry_release(|| {
+            attempts += 1;
+            ensure!(attempts >= 2, "Win32 refused release");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
 }

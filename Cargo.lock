@@ -1191,6 +1191,7 @@ dependencies = [
  "lz4_flex",
  "paddesk-protocol",
  "paddesk-transport",
+ "tempfile",
  "tokio",
 ]
 
@@ -1247,6 +1248,7 @@ dependencies = [
  "paddesk-input",
  "paddesk-protocol",
  "paddesk-transport",
+ "tempfile",
  "tokio",
  "windows",
 ]

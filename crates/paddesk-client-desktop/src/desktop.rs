@@ -73,7 +73,14 @@ pub fn run() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let client = runtime.block_on(connect(&args))?;
+    let client = match runtime.block_on(connect(&args)) {
+        Ok(client) => client,
+        Err(error) => {
+            // An OS stdin read cannot be cancelled when pairing expires.
+            runtime.shutdown_background();
+            return Err(error);
+        }
+    };
     let decoder = WmfHardwareDecoder::new(&client.display)?;
     let mut session = Session {
         meter: args
@@ -107,7 +114,11 @@ pub fn run() -> Result<()> {
             }
             Ok::<(), anyhow::Error>(())
         })?;
-        session.client.close();
+        runtime.block_on(
+            session
+                .client
+                .disconnect(paddesk_protocol::ReclaimPolicy::GracePeriod),
+        )?;
     } else {
         let mut viewer = Viewer {
             session,
@@ -121,10 +132,16 @@ pub fn run() -> Result<()> {
             hud_text: Vec::new(),
         };
         EventLoop::new()?.run_app(&mut viewer)?;
-        viewer.session.client.close();
+        let disconnect = runtime.block_on(
+            viewer
+                .session
+                .client
+                .disconnect(paddesk_protocol::ReclaimPolicy::GracePeriod),
+        );
         if let Some(error) = viewer.error {
             return Err(error);
         }
+        disconnect?;
     }
     Ok(())
 }
@@ -165,11 +182,14 @@ async fn connect(args: &Args) -> Result<Client> {
     };
     tokio::time::timeout(
         Duration::from_secs(60),
-        Client::connect_with_pin(&path, config, || {
-            eprint!("Enter the PIN displayed by the host: ");
-            let mut pin = String::new();
-            io::stdin().read_line(&mut pin)?;
-            Ok(pin)
+        Client::connect_with_async_pin(&path, config, || async {
+            tokio::task::spawn_blocking(|| {
+                eprint!("Enter the PIN displayed by the host: ");
+                let mut pin = String::new();
+                io::stdin().read_line(&mut pin)?;
+                Ok(pin)
+            })
+            .await?
         }),
     )
     .await

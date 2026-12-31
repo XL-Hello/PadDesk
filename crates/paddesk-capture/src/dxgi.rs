@@ -317,11 +317,7 @@ impl DesktopCapture {
     /// Reopens the same target on the shared adapter. After success the caller
     /// should renegotiate changed dimensions and request a fresh IDR.
     pub fn recreate(&mut self) -> Result<()> {
-        self.duplication = None;
-        self.last = None;
-        self.pool.clear();
-        self.cursor_shape = None;
-        self.sharp_sent = false;
+        self.invalidate_duplication();
         let (_, output) = find_output(
             self.target
                 .as_ref()
@@ -334,6 +330,14 @@ impl DesktopCapture {
         self.desc = desc;
         self.last_change = Instant::now();
         Ok(())
+    }
+
+    fn invalidate_duplication(&mut self) {
+        self.duplication = None;
+        self.last = None;
+        self.pool.clear();
+        self.cursor_shape = None;
+        self.sharp_sent = false;
     }
 
     pub fn acquire_next_frame(&mut self, timeout_ms: u32) -> Result<CaptureEvent> {
@@ -349,7 +353,7 @@ impl DesktopCapture {
             Ok(()) => {}
             Err(err) if err.code() == DXGI_ERROR_WAIT_TIMEOUT => return self.idle(),
             Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
-                self.duplication = None;
+                self.invalidate_duplication();
                 return Ok(CaptureEvent::AccessLost);
             }
             Err(err) => return Err(err.into()),
@@ -359,7 +363,7 @@ impl DesktopCapture {
         let released = acquired_frame.release();
         let lost = |err: &CaptureError| matches!(err, CaptureError::Windows(err) if err.code() == DXGI_ERROR_ACCESS_LOST);
         if event.as_ref().is_err_and(lost) || released.as_ref().is_err_and(lost) {
-            self.duplication = None;
+            self.invalidate_duplication();
             return Ok(CaptureEvent::AccessLost);
         }
         released?;

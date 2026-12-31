@@ -187,6 +187,10 @@ pub trait VirtualDisplayBackend: Send + Sync {
 
     fn detach_and_reclaim(&mut self, handle: &VirtualDisplayHandle) -> Result<(), DisplayError>;
 
+    fn reclaim_pending(&mut self) -> Result<(), DisplayError> {
+        Ok(())
+    }
+
     fn cleanup_orphans(&mut self) -> Result<usize, DisplayError>;
 }
 

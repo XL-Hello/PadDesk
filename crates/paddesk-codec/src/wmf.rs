@@ -25,6 +25,8 @@ use crate::{converter::valid_nv12_size, AnnexBError, CodecId, Nv12Surface, Param
 
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
+    #[error("hardware encoder made no progress before the deadline")]
+    Stalled,
     #[error(transparent)]
     Windows(#[from] WinError),
     #[error(transparent)]
@@ -89,6 +91,15 @@ pub fn probe_hardware_encoders(adapter: Option<LUID>, codec: CodecId) -> Result<
         .collect()
 }
 
+const ENCODER_PROGRESS_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn check_encoder_progress(now: Instant, start: Option<Instant>) -> Result<()> {
+    if start.is_some_and(|start| now.saturating_duration_since(start) >= ENCODER_PROGRESS_TIMEOUT) {
+        return Err(CodecError::Stalled);
+    }
+    Ok(())
+}
+
 struct PendingFrame {
     capture_ts_us: u64,
     submitted: Instant,
@@ -104,6 +115,7 @@ pub struct WmfHardwareEncoder {
     input: u32,
     output: u32,
     credits: u32,
+    credit_wait_since: Option<Instant>,
     codec: CodecId,
     config: EncoderConfig,
     name: String,
@@ -134,6 +146,7 @@ impl WmfHardwareEncoder {
                 Ok(setup) => {
                     let mut encoder = Self {
                         mft: setup.transform,
+                        credit_wait_since: setup.events.as_ref().map(|_| Instant::now()),
                         events: setup.events,
                         api: setup.api,
                         _manager: setup.manager,
@@ -360,6 +373,9 @@ impl VideoEncoder for WmfHardwareEncoder {
         }
         if self.events.is_some() {
             self.credits -= 1;
+            if self.credits == 0 {
+                self.credit_wait_since = Some(submitted);
+            }
         }
         self.pending.insert(
             pts,
@@ -376,35 +392,48 @@ impl VideoEncoder for WmfHardwareEncoder {
     }
 
     fn poll_output(&mut self) -> Result<Option<EncodedFrame>> {
-        let Some(events) = self.events.clone() else {
-            return if self.pending.is_empty() {
-                Ok(None)
-            } else {
-                self.process_output()
-            };
-        };
-        loop {
-            // SAFETY: the event generator is alive and polling on the MFT
-            // owner thread uses the nonblocking event retrieval contract.
-            let event = unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
-            let event = match event {
-                Ok(event) => event,
-                Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(None),
-                Err(err) => return Err(err.into()),
-            };
-            // SAFETY: event owns its IMFMediaEvent interface.
-            let kind = unsafe {
-                event.GetStatus()?.ok()?;
-                event.GetType()?
-            };
-            if kind == METransformNeedInput.0 as u32 {
-                self.credits += 1;
-            } else if kind == METransformHaveOutput.0 as u32 {
-                if let Some(frame) = self.process_output()? {
-                    return Ok(Some(frame));
+        // Drain events that arrived while the capture worker was paused before
+        // declaring the credit or sample deadline expired.
+        let frame = if let Some(events) = self.events.clone() {
+            let mut frame = None;
+            for _ in 0..64 {
+                // SAFETY: the event generator is alive and polling on the MFT
+                // owner thread uses the nonblocking event retrieval contract.
+                let event = match unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) } {
+                    Ok(event) => event,
+                    Err(err) if err.code() == MF_E_NO_EVENTS_AVAILABLE => break,
+                    Err(err) => return Err(err.into()),
+                };
+                // SAFETY: event owns its IMFMediaEvent interface.
+                let kind = unsafe {
+                    event.GetStatus()?.ok()?;
+                    event.GetType()?
+                };
+                if kind == METransformNeedInput.0 as u32 {
+                    self.credits = self.credits.saturating_add(1);
+                    self.credit_wait_since = None;
+                } else if kind == METransformHaveOutput.0 as u32 {
+                    frame = self.process_output()?;
+                    if frame.is_some() {
+                        break;
+                    }
                 }
             }
+            frame
+        } else if self.pending.is_empty() {
+            None
+        } else {
+            self.process_output()?
+        };
+        if frame.is_none() {
+            let now = Instant::now();
+            check_encoder_progress(
+                now,
+                self.pending.values().map(|sample| sample.submitted).min(),
+            )?;
+            check_encoder_progress(now, self.credit_wait_since)?;
         }
+        Ok(frame)
     }
 
     fn force_keyframe(&mut self) {
@@ -822,5 +851,22 @@ impl Drop for BitstreamLock<'_> {
         // SAFETY: this guard is created after exactly one successful Lock and
         // is dropped while the compressed output buffer is still alive.
         let _ = unsafe { self.0.Unlock() };
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    #[test]
+    fn deadline_detects_a_stalled_sample_or_missing_input_credit() {
+        let start = Instant::now();
+        let deadline = start + ENCODER_PROGRESS_TIMEOUT;
+        assert!(check_encoder_progress(deadline, None).is_ok());
+        assert!(check_encoder_progress(deadline - Duration::from_millis(1), Some(start)).is_ok());
+        assert!(matches!(
+            check_encoder_progress(deadline, Some(start)),
+            Err(CodecError::Stalled)
+        ));
     }
 }

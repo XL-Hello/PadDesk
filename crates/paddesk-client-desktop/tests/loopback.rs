@@ -38,7 +38,9 @@ fn hardware_loopback_cursor_input_and_grace_reclaim() {
     // Cargo builds the viewer's executable for its integration test. Build
     // the sibling host explicitly so a stale binary cannot give a false pass.
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let target_dir = workspace.join("target");
+    let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(|path| workspace.join(path))
+        .unwrap_or_else(|| workspace.join("target"));
     let output = Command::new(env!("CARGO"))
         .args(["build", "-p", "paddesk-host", "--target-dir"])
         .arg(&target_dir)

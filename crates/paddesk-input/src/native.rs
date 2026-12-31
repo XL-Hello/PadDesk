@@ -311,7 +311,11 @@ mod tests {
                 },
                 |flags, data| {
                     buttons.push((flags, data));
-                    Ok(())
+                    if flags == MOUSEEVENTF_XUP {
+                        Err(InputError::Rejected)
+                    } else {
+                        Ok(())
+                    }
                 },
             )
             .is_err());
@@ -319,7 +323,7 @@ mod tests {
             buttons,
             [(MOUSEEVENTF_LEFTUP, 0), (MOUSEEVENTF_XUP, XBUTTON1 as u32)]
         );
-        assert_eq!(injector.buttons, 0);
+        assert_eq!(injector.buttons, 0b01000);
         assert_eq!(injector.keys, [(0x1d, true)].into());
         injector
             .release(
@@ -327,9 +331,13 @@ mod tests {
                     assert_eq!(key, (0x1d, true));
                     Ok(())
                 },
-                |_, _| panic!("button already released"),
+                |flags, data| {
+                    assert_eq!((flags, data), (MOUSEEVENTF_XUP, XBUTTON1 as u32));
+                    Ok(())
+                },
             )
             .unwrap();
         assert!(injector.keys.is_empty());
+        assert_eq!(injector.buttons, 0);
     }
 }

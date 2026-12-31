@@ -225,6 +225,29 @@ impl VideoReassembler {
         expiry.into_iter().chain(retry).min()
     }
 
+    /// Drop a damaged frame and request a fresh IDR using the same PLI
+    /// throttle as ordinary datagram loss.
+    pub fn drop_datagram(&mut self, datagram: Option<&[u8]>, now: Instant) -> Option<VideoEvent> {
+        let id = datagram
+            .filter(|bytes| bytes.first() == Some(&VIDEO_TAG))
+            .and_then(|bytes| bytes.get(1..5))
+            .map(|id| u32::from_le_bytes(id.try_into().expect("four frame ID bytes")));
+        if let Some(id) = id {
+            if self.retired.is_some_and(|retired| !newer(id, retired)) {
+                return None;
+            }
+            if self.frames.iter().any(|frame| frame.id == id)
+                || self
+                    .last_good
+                    .is_some_and(|last| id == last.wrapping_add(1))
+            {
+                self.retire(id);
+            }
+        }
+        self.awaiting_idr = true;
+        self.pli(now)
+    }
+
     pub fn push(&mut self, datagram: Bytes, now: Instant) -> Result<Option<VideoEvent>, FecError> {
         let header = validate_shard(&datagram)?;
         self.expire(now);

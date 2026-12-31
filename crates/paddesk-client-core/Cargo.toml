@@ -11,5 +11,8 @@ paddesk-protocol = { path = "../paddesk-protocol" }
 paddesk-transport = { path = "../paddesk-transport" }
 tokio = { workspace = true, features = ["macros", "rt", "time", "sync"] }
 
+[dev-dependencies]
+tempfile = "3"
+
 [lints]
 workspace = true

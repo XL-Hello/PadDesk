@@ -4,6 +4,8 @@ mod cursor;
 mod stats;
 
 use std::{
+    collections::HashSet,
+    future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::{Arc, Mutex},
@@ -13,11 +15,11 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use paddesk_protocol::*;
 use paddesk_transport::{
-    discovery::{MdnsBrowser, MdnsEvent},
+    discovery::{BroadcastBrowser, DiscoveredHost, MdnsBrowser, MdnsEvent},
     fec::{ReassembledFrame, VideoEvent, VideoReassembler},
-    identity::{Identity, TrustStore},
+    identity::{DiscoveryId, Identity, TrustStore},
     quic::{QuicAddress, QuicTransport},
-    Datagram, ReceivedMessage, Transport, TransportSession,
+    Datagram, ReceivedMessage, Transport, TransportError, TransportSession,
 };
 use tokio::{
     sync::{mpsc, watch, Notify},
@@ -45,14 +47,67 @@ pub struct ClientConfig {
 }
 
 pub async fn discover() -> Result<QuicAddress> {
-    let browser = MdnsBrowser::start()?;
-    loop {
-        if let MdnsEvent::Resolved { host, .. } = browser.next().await? {
-            if let Some(address) = host.quic_addresses().next() {
+    DiscoveryBrowser::start().await?.next().await
+}
+
+/// A merged discovery stream. Each advertised device ID is emitted once.
+pub struct DiscoveryBrowser {
+    mdns: Option<MdnsBrowser>,
+    broadcast: Option<BroadcastBrowser>,
+    seen: HashSet<DiscoveryId>,
+}
+
+impl DiscoveryBrowser {
+    pub async fn start() -> Result<Self> {
+        let mdns = MdnsBrowser::start();
+        let broadcast = BroadcastBrowser::start().await;
+        if let (Err(mdns), Err(broadcast)) = (&mdns, &broadcast) {
+            bail!("mDNS discovery failed: {mdns}; broadcast discovery failed: {broadcast}");
+        }
+        Ok(Self {
+            mdns: mdns.ok(),
+            broadcast: broadcast.ok(),
+            seen: HashSet::new(),
+        })
+    }
+
+    pub async fn next(&mut self) -> Result<QuicAddress> {
+        loop {
+            let host = tokio::select! {
+                result = async { self.mdns.as_ref().unwrap().next().await }, if self.mdns.is_some() => {
+                    match result {
+                        Ok(MdnsEvent::Resolved { host, .. }) => host,
+                        Ok(_) => continue,
+                        Err(error) => {
+                            self.mdns = None;
+                            if self.broadcast.is_none() { return Err(error.into()); }
+                            continue;
+                        }
+                    }
+                }
+                result = async { self.broadcast.as_ref().unwrap().next().await }, if self.broadcast.is_some() => {
+                    match result {
+                        Ok(host) => host,
+                        Err(error) => {
+                            self.broadcast = None;
+                            if self.mdns.is_none() { return Err(error.into()); }
+                            continue;
+                        }
+                    }
+                }
+                else => bail!("no active discovery sources"),
+            };
+            if let Some(address) = unique_address(&mut self.seen, &host) {
                 return Ok(address);
             }
         }
     }
+}
+
+fn unique_address(seen: &mut HashSet<DiscoveryId>, host: &DiscoveredHost) -> Option<QuicAddress> {
+    host.quic_addresses()
+        .next()
+        .filter(|_| seen.insert(host.advertisement.id))
 }
 
 pub struct Client {
@@ -94,8 +149,23 @@ impl FrameSlot {
     }
 
     fn close(&self) {
-        self.pending.lock().unwrap().1 = true;
+        self.pending
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .1 = true;
         self.changed.notify_one();
+    }
+}
+
+struct ReceiverGuard {
+    frames: Arc<FrameSlot>,
+    session: Arc<TransportSession>,
+}
+
+impl Drop for ReceiverGuard {
+    fn drop(&mut self) {
+        self.frames.close();
+        self.session.close();
     }
 }
 
@@ -111,6 +181,14 @@ impl Client {
         path: &Path,
         config: ClientConfig,
         request_pin: impl FnOnce() -> Result<String>,
+    ) -> Result<Self> {
+        Self::connect_with_async_pin(path, config, || std::future::ready(request_pin())).await
+    }
+
+    pub async fn connect_with_async_pin<F: Future<Output = Result<String>>>(
+        path: &Path,
+        config: ClientConfig,
+        request_pin: impl FnOnce() -> F,
     ) -> Result<Self> {
         let epoch = Instant::now();
         std::fs::create_dir_all(path)?;
@@ -165,7 +243,7 @@ impl Client {
                 };
                 let pin = match config.pin {
                     Some(pin) => pin,
-                    None => request_pin()?,
+                    None => request_pin().await?,
                 };
                 let proof = session.answer_pairing(&challenge, pin.trim())?;
                 sender
@@ -205,9 +283,12 @@ impl Client {
             epoch,
         };
         let session = Arc::new(session);
-        let running_session = session.clone();
+        let guard = ReceiverGuard {
+            frames: frames.clone(),
+            session: session.clone(),
+        };
         tokio::spawn(async move {
-            let session = &running_session;
+            let session = &guard.session;
             let result = tokio::select! {
                 result = realtime.control(session) => result,
                 result = realtime.cursor(session) => result,
@@ -218,8 +299,7 @@ impl Client {
             if let Err(error) = result {
                 eprintln!("PadDesk session: {error:#}");
             }
-            session.close();
-            realtime.frames.close();
+            drop(guard);
             drop(transport);
         });
         Ok(Self {
@@ -269,6 +349,28 @@ impl Client {
 
     pub fn report_render(&self, decode: Duration, present: Option<Duration>) {
         self.stats.lock().unwrap().render(decode, present);
+    }
+
+    pub async fn disconnect(&self, policy: ReclaimPolicy) -> Result<()> {
+        let result = time::timeout(Duration::from_secs(1), async {
+            self.session
+                .sender()
+                .send_control(
+                    &ControlMessage::SessionControl(SessionControl {
+                        action: SessionAction::Disconnect(policy),
+                    }),
+                    0,
+                )
+                .await?;
+            // A local QUIC close can discard STREAM frames queued for transmission.
+            // Wait for the host to consume Disconnect and close its end first.
+            self.session.closed().await;
+            Ok::<_, TransportError>(())
+        })
+        .await;
+        self.close();
+        result.context("host did not close after Disconnect")??;
+        Ok(())
     }
 
     pub fn close(&self) {
@@ -387,13 +489,27 @@ impl Realtime {
             } else {
                 let deadline = reassembler.next_deadline();
                 tokio::select! {
-                    incoming = session.receiver().recv_datagram() => match incoming? {
-                        Datagram::CursorMove(movement) => {
+                    incoming = session.receiver().recv_datagram() => match incoming {
+                        Ok(Datagram::CursorMove(movement)) => {
                             let mut cursor = self.cursor.lock().unwrap();
                             if cursor.move_to(movement) { self.cursor_send.send_replace(cursor.snapshot()); }
                             None
                         }
-                        Datagram::VideoShard(shard) => reassembler.push(shard, Instant::now())?,
+                        Ok(Datagram::VideoShard(shard)) => {
+                            let now = Instant::now();
+                            match reassembler.push(shard.clone(), now) {
+                                Ok(event) => event,
+                                Err(_) => {
+                                    self.stats.lock().unwrap().drop_datagram();
+                                    reassembler.drop_datagram(Some(&shard), now)
+                                }
+                            }
+                        }
+                        Err(TransportError::InvalidDatagram) => {
+                            self.stats.lock().unwrap().drop_datagram();
+                            reassembler.drop_datagram(None, Instant::now())
+                        }
+                        Err(error) => return Err(error.into()),
                     },
                     _ = async { time::sleep_until(deadline.expect("enabled deadline").into()).await }, if deadline.is_some() => None,
                 }
@@ -421,5 +537,161 @@ impl Realtime {
                 None => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paddesk_transport::{discovery::Advertisement, fec::VideoPacketizer};
+
+    #[test]
+    fn discovery_deduplicates_mdns_and_broadcast_addresses_by_device_id() {
+        let id = [7; 8];
+        let advertisement = Advertisement::new(id, "PadDesk");
+        let mut host = DiscoveredHost {
+            advertisement,
+            addresses: vec!["192.168.1.10:47890".parse().unwrap()],
+        };
+        let mut seen = HashSet::new();
+        assert_eq!(
+            unique_address(&mut seen, &host).unwrap().expected_id,
+            Some(id)
+        );
+        host.addresses[0] = "192.168.2.10:47890".parse().unwrap();
+        assert!(unique_address(&mut seen, &host).is_none());
+    }
+
+    #[tokio::test]
+    async fn corrupted_video_requests_idr_and_leaves_input_and_control_alive() {
+        let scratch = tempfile::tempdir().unwrap();
+        let host_path = scratch.path().join("host");
+        std::fs::create_dir(&host_path).unwrap();
+        let identity = Arc::new(Identity::load_or_create(host_path.join("identity.toml")).unwrap());
+        let transport = QuicTransport::listen(
+            "127.0.0.1:0".parse().unwrap(),
+            identity.clone(),
+            TrustStore::new(host_path.join("trusted.toml")),
+        )
+        .unwrap();
+        let config = ClientConfig {
+            address: QuicAddress {
+                addr: transport.local_addr().unwrap(),
+                expected_id: Some(identity.discovery_id()),
+            },
+            device_name: "test client".into(),
+            platform: Platform::Windows,
+            mode: DisplayConfigReq {
+                width: 640,
+                height: 400,
+                refresh_hz: 60,
+                orientation: 0,
+                codec: CodecId::H264,
+                quality_preset: QualityPreset::SharpOffice,
+                target_bitrate_kbps: 4000,
+            },
+            pin: None,
+            trust_loopback: true,
+        };
+        let host = async {
+            let session = transport.accept().await.unwrap();
+            assert!(matches!(
+                next_control(&session).await.unwrap().decode().unwrap(),
+                ControlMessage::ClientHello(_)
+            ));
+            session.trust_loopback_peer().unwrap();
+            let sender = session.sender();
+            sender
+                .send_control(
+                    &ControlMessage::ServerHello(ServerHello {
+                        proto_ver: PROTOCOL_VERSION,
+                        host_id: identity.device_id(),
+                        host_name: "Test Host".into(),
+                        auth_state: AuthState::Trusted,
+                        encoders: vec![CodecCap::H264],
+                        vdd_available: false,
+                    }),
+                    0,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                next_control(&session).await.unwrap().decode().unwrap(),
+                ControlMessage::DisplayConfigReq(_)
+            ));
+            sender
+                .send_control(
+                    &ControlMessage::DisplayConfigAck(DisplayConfigAck {
+                        ok: true,
+                        applied_w: 640,
+                        applied_h: 400,
+                        applied_hz: 60,
+                        applied_codec: CodecId::H264,
+                        color_range: ColorRange::Limited,
+                        error_msg: None,
+                    }),
+                    0,
+                )
+                .await
+                .unwrap();
+            let mut packetizer = VideoPacketizer::default();
+            let mut damaged = packetizer
+                .packetize(0, 0, VideoFlags::IS_KEYFRAME, &[0, 0, 1, 0x65], 0.0)
+                .unwrap()[0]
+                .to_vec();
+            damaged[17..21].fill(0xff);
+            sender
+                .send_video_frame(vec![damaged.into()])
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            let pli = session.receiver().recv_input().await.unwrap().unwrap();
+            assert!(matches!(
+                pli.decode().unwrap(),
+                ControlMessage::ForceIdrReq(_)
+            ));
+            let idr = packetizer
+                .packetize(1, 1, VideoFlags::IS_KEYFRAME, &[0, 0, 1, 0x65], 0.0)
+                .unwrap();
+            sender.send_video_frame(idr).unwrap().wait().await.unwrap();
+            loop {
+                let frame = session.receiver().recv_input().await.unwrap().unwrap();
+                if matches!(frame.decode().unwrap(), ControlMessage::KeyEvent(_)) {
+                    break;
+                }
+            }
+            loop {
+                let frame = next_control(&session).await.unwrap();
+                if let ControlMessage::SessionControl(SessionControl { action }) =
+                    frame.decode().unwrap()
+                {
+                    assert_eq!(action, SessionAction::Disconnect(ReclaimPolicy::ReclaimNow));
+                    break;
+                }
+            }
+            session.close();
+        };
+        let client_path = scratch.path().join("client");
+        let client = async {
+            let client = Client::connect(&client_path, config).await.unwrap();
+            assert_eq!(client.next_frame().await.unwrap().frame.frame_id, 1);
+            client
+                .try_send_input(Input::Key(KeyEvent {
+                    seq: 1,
+                    scancode: 0x1e,
+                    flags: KeyEvent::DOWN,
+                    reserved: 0,
+                    modifiers: 0,
+                }))
+                .unwrap();
+            client.disconnect(ReclaimPolicy::ReclaimNow).await.unwrap();
+            assert!(client.next_frame().await.is_none());
+        };
+        tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(host, client);
+        })
+        .await
+        .unwrap();
     }
 }

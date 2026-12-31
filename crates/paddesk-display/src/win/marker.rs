@@ -16,29 +16,46 @@ use windows::Win32::{
 
 const TARGET: &str = r"ROOT\MTTVDD";
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DevicePaths {
+    pub(super) adapter: String,
+    pub(super) monitor: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum LeaseStage {
+    #[default]
+    Attaching,
+    Enabling,
+    Active,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Marker {
     pid: u32,
     created: u64,
     target: String,
     #[serde(default)]
-    pub(super) target_id: Option<u32>,
+    pub(super) paths: Option<DevicePaths>,
+    #[serde(default)]
+    pub(super) stage: LeaseStage,
 }
 
 impl Marker {
-    pub(super) fn current(target_id: Option<u32>) -> Result<Self, DisplayError> {
+    pub(super) fn current(paths: Option<DevicePaths>) -> Result<Self, DisplayError> {
         // SAFETY: The pseudo-handle refers to the live current process and must not be closed.
         let handle = unsafe { GetCurrentProcess() };
         Ok(Self {
             pid: std::process::id(),
             created: process_creation(handle)?,
             target: TARGET.into(),
-            target_id,
+            paths,
+            stage: LeaseStage::Attaching,
         })
     }
 
     pub(super) fn is_live(&self) -> Result<bool, DisplayError> {
-        // SAFETY: The PID was deserialized as a nonzero u32 and no handle inheritance is requested.
+        // SAFETY: The store validates the PID, or it comes from the current process. No handle inheritance is requested.
         let handle = match unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -161,7 +178,11 @@ mod tests {
 
     #[test]
     fn marker_serialization_and_pid_reuse() {
-        let marker = Marker::current(Some(256)).unwrap();
+        let marker = Marker::current(Some(DevicePaths {
+            adapter: "adapter".into(),
+            monitor: "monitor".into(),
+        }))
+        .unwrap();
         let read: Marker = serde_json::from_slice(&serde_json::to_vec(&marker).unwrap()).unwrap();
         assert_eq!(marker, read);
         assert!(read.is_live().unwrap());
@@ -185,7 +206,8 @@ mod tests {
             pid,
             created: 0,
             target: TARGET.into(),
-            target_id: None,
+            paths: None,
+            stage: LeaseStage::Attaching,
         };
         assert!(!marker.is_live().unwrap());
     }

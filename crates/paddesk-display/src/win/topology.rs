@@ -1,9 +1,12 @@
-use super::win_error;
+use super::{marker::DevicePaths, win_error};
 use crate::{
     DisplayError, DisplayModeSpec, DisplayOutput, Orientation, RectI32, RelativePlacement,
     VirtualDisplayHandle,
 };
-use std::{collections::HashSet, mem::size_of};
+use std::{
+    collections::{HashMap, HashSet},
+    mem::size_of,
+};
 use windows::Win32::{
     Devices::Display::*,
     Foundation::{ERROR_INSUFFICIENT_BUFFER, LUID, POINTL},
@@ -20,10 +23,6 @@ pub(super) struct TargetKey((i32, u32), u32);
 impl TargetKey {
     pub(super) fn from_handle(handle: &VirtualDisplayHandle) -> Self {
         Self(handle.adapter_luid, handle.target_id)
-    }
-
-    pub(super) fn id(self) -> u32 {
-        self.1
     }
 
     fn from_path(path: &DISPLAYCONFIG_PATH_INFO) -> Self {
@@ -90,6 +89,12 @@ fn utf16(chars: &[u16]) -> String {
     String::from_utf16_lossy(chars.split(|unit| *unit == 0).next().unwrap_or_default())
 }
 
+const _: () = {
+    assert!(std::mem::offset_of!(DISPLAYCONFIG_ADAPTER_NAME, header) == 0);
+    assert!(std::mem::offset_of!(DISPLAYCONFIG_TARGET_DEVICE_NAME, header) == 0);
+    assert!(std::mem::offset_of!(DISPLAYCONFIG_SOURCE_DEVICE_NAME, header) == 0);
+};
+
 fn adapter_path(id: LUID) -> Result<String, DisplayError> {
     let mut name = DISPLAYCONFIG_ADAPTER_NAME {
         header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -100,8 +105,11 @@ fn adapter_path(id: LUID) -> Result<String, DisplayError> {
         },
         ..Default::default()
     };
-    // SAFETY: The header is the first field of a live, writable repr(C) adapter-info packet.
-    let status = unsafe { DisplayConfigGetDeviceInfo(&mut name.header) };
+    // SAFETY: The offset-zero header describes the entire writable repr(C) packet.
+    // The raw pointer derives from the whole packet, which is exclusive for the call.
+    let status = unsafe {
+        DisplayConfigGetDeviceInfo((&raw mut name).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>())
+    };
     ccd_status("query display adapter name", status as u32)?;
     Ok(utf16(&name.adapterDevicePath))
 }
@@ -116,8 +124,11 @@ fn target_names(path: &DISPLAYCONFIG_PATH_INFO) -> (String, String) {
         },
         ..Default::default()
     };
-    // SAFETY: The header starts a writable target-name packet. An unavailable name leaves it empty.
-    let status = unsafe { DisplayConfigGetDeviceInfo(&mut name.header) };
+    // SAFETY: The offset-zero header describes the entire writable repr(C) packet.
+    // The raw pointer derives from the whole packet, which is exclusive for the call.
+    let status = unsafe {
+        DisplayConfigGetDeviceInfo((&raw mut name).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>())
+    };
     if status == 0 {
         (
             utf16(&name.monitorFriendlyDeviceName),
@@ -138,8 +149,11 @@ fn source_name(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String, DisplayError> {
         },
         ..Default::default()
     };
-    // SAFETY: The header starts a writable source-name packet with the size requested by Win32.
-    let status = unsafe { DisplayConfigGetDeviceInfo(&mut name.header) };
+    // SAFETY: The offset-zero header describes the entire writable repr(C) packet.
+    // The raw pointer derives from the whole packet, which is exclusive for the call.
+    let status = unsafe {
+        DisplayConfigGetDeviceInfo((&raw mut name).cast::<DISPLAYCONFIG_DEVICE_INFO_HEADER>())
+    };
     ccd_status("query GDI source name", status as u32)?;
     Ok(utf16(&name.viewGdiDeviceName))
 }
@@ -495,9 +509,9 @@ impl Topology {
     }
 }
 
-pub(super) fn available_mtt_targets() -> Result<HashSet<TargetKey>, DisplayError> {
+pub(super) fn available_mtt_targets() -> Result<HashMap<TargetKey, DevicePaths>, DisplayError> {
     let all = query(QDC_ALL_PATHS)?;
-    let mut targets = HashSet::new();
+    let mut targets = HashMap::new();
     let mut inspected = HashSet::new();
     for path in &all.paths {
         let key = TargetKey::from_path(path);
@@ -508,7 +522,7 @@ pub(super) fn available_mtt_targets() -> Result<HashSet<TargetKey>, DisplayError
             let adapter = adapter_path(path.targetInfo.adapterId)?;
             let (_, monitor) = target_names(path);
             if is_mtt_vdd(&adapter, &monitor) {
-                targets.insert(key);
+                targets.insert(key, DevicePaths { adapter, monitor });
             }
         }
     }

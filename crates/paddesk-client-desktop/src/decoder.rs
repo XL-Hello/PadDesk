@@ -395,6 +395,15 @@ fn set_nv12(transform: &IMFTransform, stream: u32) -> Result<()> {
             match transform.GetOutputAvailableType(stream, index) {
                 Ok(ty) if ty.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_NV12 => {
                     transform.SetOutputType(stream, &ty, 0)?;
+                    let info = transform.GetOutputStreamInfo(stream)?;
+                    ensure!(
+                        info.dwFlags
+                            & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0
+                                | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0)
+                                as u32
+                            != 0,
+                        "decoder requires caller-provided output samples"
+                    );
                     return Ok(());
                 }
                 Ok(_) => {}

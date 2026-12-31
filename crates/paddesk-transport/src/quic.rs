@@ -23,6 +23,8 @@ use crate::Transport;
 
 const ALPN: &[u8] = b"paddesk/1";
 const CURSOR_MOVE_TAG: u8 = 0x02;
+// Leave space in a QUIC packet for a small control STREAM frame, such as Pong.
+const VIDEO_PACKET_HEADROOM: usize = 96;
 const PIN_LIFETIME: Duration = Duration::from_secs(60);
 const PIN_EXPORTER_LABEL: &[u8] = b"EXPORTER-PadDesk-v1-Pairing";
 
@@ -349,6 +351,10 @@ impl TransportSession {
         self.state.connection.close(0u32.into(), b"session closed");
     }
 
+    pub async fn closed(&self) {
+        self.state.connection.closed().await;
+    }
+
     pub fn start_pairing(&self) -> Result<PendingPin, TransportError> {
         if self.state.role != Role::Host || self.challenge_started.swap(true, Ordering::AcqRel) {
             return Err(TransportError::PairingRejected);
@@ -530,15 +536,16 @@ impl SessionState {
 pub struct TransportSender {
     state: Arc<SessionState>,
     realtime: Arc<Mutex<Option<StreamWriter>>>,
-    video: Option<watch::Sender<Option<Arc<VideoBatch>>>>,
+    video: Option<VideoQueue>,
 }
 
 impl TransportSender {
     fn new(state: Arc<SessionState>) -> Self {
         let video = (state.role == Role::Host).then(|| {
-            let (tx, rx) = watch::channel(None);
-            tokio::spawn(send_video(state.connection.clone(), rx));
-            tx
+            let (frames, queue) = watch::channel(None);
+            let (cursor, movements) = watch::channel(None);
+            tokio::spawn(send_video(state.connection.clone(), queue, movements));
+            VideoQueue { frames, cursor }
         });
         Self {
             state,
@@ -604,20 +611,22 @@ impl TransportSender {
         if self.state.role != Role::Host {
             return Err(TransportError::WrongChannel);
         }
-        let mut bytes = [0; 13];
-        bytes[0] = CURSOR_MOVE_TAG;
-        bytes[1..].copy_from_slice(&movement.encode()?);
-        self.state
-            .connection
-            .send_datagram(Bytes::copy_from_slice(&bytes))?;
+        if let Some(reason) = self.state.connection.close_reason() {
+            return Err(reason.into());
+        }
+        let queue = self.video.as_ref().ok_or(TransportError::WrongChannel)?;
+        queue
+            .cursor
+            .send(Some(encode_cursor_move(movement)?))
+            .map_err(|_| TransportError::StreamClosed)?;
         Ok(())
     }
 
     pub fn max_video_datagram_bytes(&self) -> Option<usize> {
-        self.state
-            .connection
-            .max_datagram_size()
-            .map(|size| size.min(MAX_DATAGRAM_BYTES))
+        self.state.connection.max_datagram_size().map(|size| {
+            size.saturating_sub(VIDEO_PACKET_HEADROOM)
+                .min(MAX_DATAGRAM_BYTES)
+        })
     }
 
     /// Submit a packetized frame without waiting for network I/O. One frame
@@ -657,7 +666,7 @@ impl TransportSender {
                 complete,
             })),
         }));
-        if !queue.send_if_modified(|slot| {
+        if !queue.frames.send_if_modified(|slot| {
             if !keyframe
                 && slot.as_ref().is_some_and(|old| {
                     old.keyframe && old.work.lock().expect("video work lock").is_some()
@@ -693,6 +702,34 @@ impl VideoSubmission {
     }
 }
 
+fn encode_cursor_move(movement: CursorMove) -> Result<Bytes, TransportError> {
+    let mut bytes = [0; 13];
+    bytes[0] = CURSOR_MOVE_TAG;
+    bytes[1..].copy_from_slice(&movement.encode()?);
+    Ok(Bytes::copy_from_slice(&bytes))
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_datagram_v1_golden_bytes() {
+    let packet = encode_cursor_move(CursorMove {
+        seq: 0x0201,
+        shape_id_low32: 0x0605_0403,
+        x_norm: 0x0807,
+        y_norm: 0x0a09,
+        visible: 1,
+        flags: 0,
+    })
+    .unwrap();
+    assert_eq!(&packet[..], &[0x02, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 1, 0]);
+}
+
+#[derive(Clone)]
+struct VideoQueue {
+    frames: watch::Sender<Option<Arc<VideoBatch>>>,
+    cursor: watch::Sender<Option<Bytes>>,
+}
+
 struct VideoBatch {
     keyframe: bool,
     work: StdMutex<Option<VideoWork>>,
@@ -703,10 +740,21 @@ struct VideoWork {
     complete: oneshot::Sender<Result<(), quinn::SendDatagramError>>,
 }
 
-async fn send_video(connection: Connection, mut queue: watch::Receiver<Option<Arc<VideoBatch>>>) {
+async fn send_video(
+    connection: Connection,
+    mut queue: watch::Receiver<Option<Arc<VideoBatch>>>,
+    mut cursor: watch::Receiver<Option<Bytes>>,
+) {
     loop {
         tokio::select! {
+            biased;
             _ = connection.closed() => return,
+            change = cursor.changed() => {
+                if change.is_err() || send_latest_cursor(&connection, &mut cursor).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             change = queue.changed() => if change.is_err() { return; },
         }
         loop {
@@ -727,7 +775,26 @@ async fn send_video(connection: Connection, mut queue: watch::Receiver<Option<Ar
                     superseded = true;
                     break;
                 }
-                result = connection.send_datagram_wait(datagram).await;
+                result = loop {
+                    if cursor.has_changed().unwrap_or(false) {
+                        let movement = send_latest_cursor(&connection, &mut cursor).await;
+                        if movement.is_err() {
+                            break movement;
+                        }
+                    }
+                    tokio::select! {
+                        biased;
+                        change = cursor.changed() => {
+                            if change.is_err() { return; }
+                            let movement = send_latest_cursor(&connection, &mut cursor).await;
+                            if movement.is_err() { break movement; }
+                        }
+                        sent = connection.send_datagram_wait(datagram.clone()) => break sent,
+                    }
+                };
+                // Yield to reliable control work even when QUIC drains the FIFO
+                // fast enough for every datagram send to complete immediately.
+                tokio::task::yield_now().await;
                 if result.is_err() {
                     break;
                 }
@@ -740,6 +807,17 @@ async fn send_video(connection: Connection, mut queue: watch::Receiver<Option<Ar
             }
         }
     }
+}
+
+async fn send_latest_cursor(
+    connection: &Connection,
+    cursor: &mut watch::Receiver<Option<Bytes>>,
+) -> Result<(), quinn::SendDatagramError> {
+    let pending = cursor.borrow_and_update().clone();
+    if let Some(bytes) = pending {
+        connection.send_datagram_wait(bytes).await?;
+    }
+    Ok(())
 }
 
 pub struct TransportReceiver {
@@ -805,11 +883,11 @@ impl TransportReceiver {
             let bytes = self.state.connection.read_datagram().await?;
             match bytes.first().copied() {
                 Some(VIDEO_TAG) => {
-                    validate_shard(&bytes)?;
                     return Ok(Datagram::VideoShard(bytes));
                 }
                 Some(CURSOR_MOVE_TAG) => {
-                    let movement = CursorMove::decode(&bytes[1..])?;
+                    let movement = CursorMove::decode(&bytes[1..])
+                        .map_err(|_| TransportError::InvalidDatagram)?;
                     if cursor_sequence
                         .is_none_or(|previous| CursorMove::is_newer_seq(movement.seq, previous))
                     {

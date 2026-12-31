@@ -22,6 +22,33 @@ fn shuffle<T>(items: &mut [T], seed: &mut u64) {
 }
 
 #[test]
+fn video_datagram_v1_golden_bytes() {
+    let packets = VideoPacketizer::default()
+        .packetize(
+            0x0403_0201,
+            0x0807_0605,
+            VideoFlags::IS_KEYFRAME,
+            &[0, 0, 0, 1, 0x65],
+            0.0,
+        )
+        .unwrap();
+    let golden = [
+        0x01, // VideoShard discriminator
+        1, 2, 3, 4, 5, 6, 7, 8, // frame ID, capture timestamp
+        0x11, 0, 1, 0, 0, 0, 10, 0, // final keyframe group, single 10-byte data shard
+        5, 0, 0, 0, // RS16 group prefix
+        0, 0, 0, 1, 0x65, 0, // Annex-B and even-byte zero padding
+    ];
+    assert_eq!(packets, [Bytes::copy_from_slice(&golden)]);
+    let reassembled = VideoReassembler::default()
+        .push(Bytes::copy_from_slice(&golden), Instant::now())
+        .unwrap();
+    assert!(
+        matches!(reassembled, Some(VideoEvent::Frame(frame)) if frame.annex_b[..] == [0, 0, 0, 1, 0x65])
+    );
+}
+
+#[test]
 fn randomized_loss_recovers_single_and_multiple_groups_bit_exactly() {
     let mut packetizer = VideoPacketizer::default();
     let mut seed = 0x8881a372u64;

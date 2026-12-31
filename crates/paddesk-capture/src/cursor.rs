@@ -114,6 +114,14 @@ impl CursorShape {
                         )
                     }
                 };
+                // The wire compositor only supports alpha. Approximate XOR with
+                // opaque black/white pixels so a pure-XOR pointer stays visible.
+                let rgba_pixel = if xor {
+                    let shade = if (x + y) % 2 == 0 { 0 } else { 255 };
+                    [shade, shade, shade, 255]
+                } else {
+                    rgba_pixel
+                };
                 rgba.extend_from_slice(&rgba_pixel);
                 if use_mask {
                     xor_mask.push(u8::from(xor));
@@ -162,7 +170,7 @@ mod tests {
         assert_eq!((shape.width, shape.height, shape.hotspot), (4, 1, (1, 0)));
         assert_eq!(
             shape.rgba,
-            [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 0,]
+            [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255,]
         );
         assert_eq!(shape.xor_mask.unwrap(), [0, 0, 0, 1]);
     }
@@ -172,7 +180,7 @@ mod tests {
         let data = [1, 2, 3, 0, 4, 5, 6, 255, 9, 9, 9, 9];
         let shape =
             CursorShape::from_dxgi(PointerFormat::MaskedColor, 2, 1, 12, (0, 0), &data).unwrap();
-        assert_eq!(shape.rgba, [3, 2, 1, 255, 6, 5, 4, 0]);
+        assert_eq!(shape.rgba, [3, 2, 1, 255, 255, 255, 255, 255]);
         assert_eq!(shape.xor_mask.unwrap(), [0, 1]);
         let changed =
             CursorShape::from_dxgi(PointerFormat::MaskedColor, 2, 1, 12, (1, 0), &data).unwrap();
