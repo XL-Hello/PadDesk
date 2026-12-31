@@ -166,4 +166,4 @@ PadDesk 默认在断开宽限期结束后自动回收虚拟显示器，Windows �
 ## 开源协议与致谢
 
 - 本项目基于 [MIT](LICENSE-MIT) 与 [Apache-2.0](LICENSE-APACHE) 双协议开源。
-- 虚拟显示驱动集成自开源项目 [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)（MIT License），感谢社区的持续维护。
+- 虚拟显示驱动集成自开源项目 [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)（MIT License），完整的第三方开源许可与版权声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

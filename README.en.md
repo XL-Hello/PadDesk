@@ -166,4 +166,4 @@ Looking to build from source, explore the Rust workspace architecture, or contri
 ## License & Acknowledgments
 
 - Dual-licensed under [MIT](LICENSE-MIT) and [Apache-2.0](LICENSE-APACHE).
-- Virtual display support integrates the open-source [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) project (MIT License).
+- Virtual display support integrates the open-source [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) project (MIT License). See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for complete third-party license notices.
