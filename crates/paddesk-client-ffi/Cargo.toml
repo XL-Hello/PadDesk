@@ -1,0 +1,32 @@
+[package]
+name = "paddesk-client-ffi"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "pad_desk_client"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+hex = "0.4"
+paddesk-client-core = { path = "../paddesk-client-core" }
+paddesk-protocol = { path = "../paddesk-protocol" }
+paddesk-transport = { path = "../paddesk-transport" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time"] }
+uniffi = { version = "0.31", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

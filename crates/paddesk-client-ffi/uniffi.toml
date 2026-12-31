@@ -1,0 +1,4 @@
+[bindings.kotlin]
+package_name = "com.paddesk.client.ffi"
+cdylib_name = "pad_desk_client"
+android = true
