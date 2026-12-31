@@ -1,0 +1,42 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Cargo lock is committed for workspace applications, ignore local temp
+*.log
+*.csv
+benchmark_*.bin
+*.h264
+*.hevc
+
+# Tauri / Node
+node_modules/
+dist/
+apps/host-ui/dist/
+crates/paddesk-host-ui/gen/
+
+# Android / Gradle
+apps/android/.gradle/
+apps/android/build/
+apps/android/*/build/
+apps/android/local.properties
+apps/android/.idea/
+*.apk
+*.aab
+*.iml
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.tmp
+
+# Runtime / Secrets / Local state
+trusted_devices.toml
+active_session.lock
+*.pem
+*.key
