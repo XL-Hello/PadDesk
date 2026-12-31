@@ -18,17 +18,25 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -39,7 +47,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -66,6 +78,7 @@ class StreamActivity : ComponentActivity() {
     private var serviceRequested = false
     private var resumed by mutableStateOf(false)
 
+    @OptIn(ExperimentalLayoutApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val entry = ActiveSessionStore.current
@@ -105,8 +118,15 @@ class StreamActivity : ComponentActivity() {
                 }
             }
         }
+        val preferences = getSharedPreferences("stream_controls", MODE_PRIVATE)
         setContent {
             PadDeskTheme {
+                var dock by remember {
+                    mutableStateOf(FloatingHandleState.restore(
+                        preferences.getString("edge", null),
+                        preferences.getFloat("yFraction", 0.5f),
+                    ))
+                }
                 Box(Modifier.fillMaxSize()) {
                     AndroidView(
                         factory = {
@@ -119,16 +139,30 @@ class StreamActivity : ComponentActivity() {
                         onRelease = { it.shutdown() },
                     )
                     if (!closed) {
-                        Column(
-                            Modifier.align(Alignment.TopEnd)
-                                .windowInsetsPadding(WindowInsets.displayCutout)
-                                .padding(12.dp),
-                            horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Toolbar()
-                            if (hud && resumed) Diagnostics(connection) { ActiveSessionStore.current === entry && !closed }
+                        if (hud && resumed) {
+                            Diagnostics(
+                                connection,
+                                Modifier.align(Alignment.BottomCenter)
+                                    .windowInsetsPadding(
+                                        WindowInsets.navigationBarsIgnoringVisibility.union(WindowInsets.displayCutout),
+                                    )
+                                    .padding(horizontal = streamHandleTouchSize, vertical = 12.dp),
+                            ) { ActiveSessionStore.current === entry && !closed }
                         }
+                        StreamControls(
+                            dock = dock,
+                            expanded = expanded,
+                            onDock = { position ->
+                                dock = position
+                                preferences.edit()
+                                    .putString("edge", position.edge.name)
+                                    .putFloat("yFraction", position.yFraction)
+                                    .apply()
+                            },
+                            onExpand = { expanded = true },
+                            onDismiss = { expanded = false },
+                            toolbar = { Toolbar() },
+                        )
                     }
                 }
             }
@@ -224,46 +258,46 @@ class StreamActivity : ComponentActivity() {
 
     @Composable
     private fun Toolbar() {
-        androidx.compose.material3.Surface(
-            color = MintTokens.bgRaised,
-            shape = MintTokens.floating,
-            shadowElevation = 4.dp,
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Row(
-                Modifier.horizontalScroll(rememberScrollState()).padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                MintButton("返回主页（保持连接）", ::returnHome, quiet = true)
-                MintButton("断开", { end(true) }, quiet = true, danger = true)
-                MintButton(if (expanded) "收起工具栏" else "工具栏", { expanded = !expanded }, quiet = true)
-                if (expanded) {
-                    Shortcut("Esc", KeyEvent.KEYCODE_ESCAPE)
-                    Shortcut("Ctrl", KeyEvent.KEYCODE_CTRL_LEFT, hold = true)
-                    Shortcut("Alt", KeyEvent.KEYCODE_ALT_LEFT, hold = true)
-                    Shortcut("Win", KeyEvent.KEYCODE_META_LEFT, hold = true)
-                    Shortcut("Tab", KeyEvent.KEYCODE_TAB)
-                    MintButton(if (touchpad) "✓ 触控板" else "触控", {
-                        touchpad = !touchpad
-                        mapper.touchpad = touchpad
-                    }, quiet = true, selected = touchpad)
-                    MintButton(if (hud) "✓ HUD" else "HUD", { hud = !hud }, quiet = true, selected = hud)
-                    MintButton("断开（保留 8 秒）", { end(false) }, quiet = true)
-                }
+            ToolbarGroup("连接") {
+                MintButton("主页", ::returnHome, quiet = true, compact = true)
+                MintButton("断开", { end(true) }, quiet = true, danger = true, compact = true)
+                MintButton("保留8s断开", { end(false) }, quiet = true, compact = true)
+            }
+            ToolbarGroup("模式") {
+                ToolbarToggle("触控板", touchpad) { setInputMode(true) }
+                ToolbarToggle("直触", !touchpad) { setInputMode(false) }
+                ToolbarToggle("HUD", hud) { hud = !hud }
+            }
+            ToolbarGroup("快捷键") {
+                Shortcut("Esc", KeyEvent.KEYCODE_ESCAPE)
+                Shortcut("Ctrl", KeyEvent.KEYCODE_CTRL_LEFT, hold = true)
+                Shortcut("Alt", KeyEvent.KEYCODE_ALT_LEFT, hold = true)
+                Shortcut("Win", KeyEvent.KEYCODE_META_LEFT, hold = true)
+                Shortcut("Tab", KeyEvent.KEYCODE_TAB)
             }
         }
     }
 
+    private fun setInputMode(useTouchpad: Boolean) {
+        touchpad = useTouchpad
+        mapper.touchpad = useTouchpad
+    }
+
     @Composable
     private fun Shortcut(label: String, key: Int, hold: Boolean = false) {
-        val selected = key in heldShortcuts
-        MintButton(
-            if (selected) "✓ $label" else label,
-            {
-                mapper.shortcut(key, hold)
-                if (hold) heldShortcuts = if (selected) heldShortcuts - key else heldShortcuts + key
-            },
-            quiet = true, selected = selected,
-        )
+        if (hold) {
+            val locked = key in heldShortcuts
+            ToolbarToggle(label, locked) {
+                mapper.shortcut(key, hold = true)
+                heldShortcuts = if (locked) heldShortcuts - key else heldShortcuts + key
+            }
+        } else {
+            MintButton(label, { mapper.shortcut(key, hold = false) }, quiet = true, compact = true)
+        }
     }
 
     companion object {
@@ -283,7 +317,30 @@ class StreamActivity : ComponentActivity() {
 }
 
 @Composable
-private fun Diagnostics(session: PadDeskSession, streaming: () -> Boolean) {
+private fun ToolbarGroup(title: String, content: @Composable () -> Unit) {
+    Column {
+        Text(title, style = MintTokens.caption, color = MintTokens.textSecondary)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) { content() }
+    }
+}
+
+@Composable
+private fun ToolbarToggle(label: String, active: Boolean, onClick: () -> Unit) {
+    MintButton(
+        if (active) "✓ $label" else label,
+        onClick,
+        modifier = Modifier.semantics { selected = active },
+        quiet = true,
+        selected = active,
+        compact = true,
+    )
+}
+
+@Composable
+private fun Diagnostics(session: PadDeskSession, modifier: Modifier, streaming: () -> Boolean) {
     var stats by remember { mutableStateOf<FfiHudStats?>(null) }
     LaunchedEffect(session) {
         while (streaming()) {
@@ -294,7 +351,7 @@ private fun Diagnostics(session: PadDeskSession, streaming: () -> Boolean) {
     stats?.let {
         val summary = String.format(
             Locale.ROOT,
-            "%.1f FPS   RTT %.1f ms   解码 %.1f ms   %d kbps   丢包 %.1f%%   %s / %s",
+            "%.1f FPS · RTT %.1fms · 解码 %.1fms · %d kbps · 丢包 %.1f%% · %s/%s",
             it.rxFpsX10.toInt() / 10.0,
             it.rttUs.toLong() / 1000.0,
             it.decodeAvgUs.toLong() / 1000.0,
@@ -303,13 +360,18 @@ private fun Diagnostics(session: PadDeskSession, streaming: () -> Boolean) {
             it.codecLabel,
             it.linkLabel,
         )
-        androidx.compose.material3.Surface(
-            color = MintTokens.bgRaised,
-            shape = MintTokens.floating,
-            shadowElevation = 4.dp,
-        ) {
-            Text(summary, Modifier.padding(12.dp), style = MintTokens.caption.copy(fontFeatureSettings = "tnum"))
-        }
+        // Keep the HUD out of Compose pointer hit testing so AndroidView receives the gesture.
+        BasicText(
+            summary,
+            modifier.background(MintTokens.bgRaised.copy(alpha = 0.72f), CircleShape)
+                .border(1.dp, MintTokens.borderSubtle, CircleShape)
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            style = MintTokens.caption.copy(color = MintTokens.textPrimary, fontFeatureSettings = "tnum"),
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            autoSize = TextAutoSize.StepBased(minFontSize = 9.sp, maxFontSize = 13.sp, stepSize = 0.5.sp),
+        )
     }
 }
 

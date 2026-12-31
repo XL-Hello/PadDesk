@@ -51,6 +51,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -160,6 +161,7 @@ internal fun MintButton(
     selected: Boolean = false,
     busyLabel: String? = null,
     danger: Boolean = false,
+    compact: Boolean = false,
 ) {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
@@ -186,12 +188,13 @@ internal fun MintButton(
     )
     Button(
         onClick = onClick,
-        modifier = modifier.heightIn(min = 48.dp).mintFocusRing(focused && usable)
+        modifier = modifier.then(if (compact) Modifier.widthIn(min = 48.dp) else Modifier)
+            .heightIn(min = 48.dp).mintFocusRing(focused && usable)
             .semantics { busyLabel?.let { stateDescription = it } },
         enabled = usable,
         shape = MintTokens.control,
         interactionSource = interaction,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+        contentPadding = PaddingValues(horizontal = if (compact) 8.dp else 16.dp, vertical = 8.dp),
         colors = ButtonDefaults.buttonColors(
             containerColor = fill, contentColor = foreground,
             disabledContainerColor = if (primary && busyLabel == null) fill.copy(alpha = .45f) else fill,
@@ -203,7 +206,13 @@ internal fun MintButton(
     ) {
         val color = LocalContentColor.current
         SubcomposeLayout { constraints ->
-            val size = subcompose("label") { Text(label, color = color, style = MintTokens.label) }
+            val size = subcompose("label") {
+                Text(
+                    label, color = color, style = MintTokens.label,
+                    maxLines = if (compact) 1 else Int.MAX_VALUE,
+                    overflow = if (compact) TextOverflow.Ellipsis else TextOverflow.Clip,
+                )
+            }
                 .single().measure(constraints)
             val content = if (busyLabel == null) size else subcompose("progress") {
                 CircularProgressIndicator(Modifier.size(20.dp), color = color, strokeWidth = 2.dp)
