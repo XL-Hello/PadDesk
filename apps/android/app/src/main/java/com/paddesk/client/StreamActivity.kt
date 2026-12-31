@@ -5,15 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import android.graphics.SurfaceTexture
-import java.util.concurrent.Executors
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -50,16 +47,17 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
 import com.paddesk.client.ffi.FfiDisplayAck
 import com.paddesk.client.ffi.FfiException
 import com.paddesk.client.ffi.FfiHudStats
 import com.paddesk.client.ffi.PadDeskSession
 import java.util.Locale
-import kotlin.concurrent.thread
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class StreamActivity : ComponentActivity() {
-    private var session: PadDeskSession? = null
+    private var active: ActiveSession? = null
     private var video: StreamView? = null
     private lateinit var mapper: InputMapper
     private lateinit var display: FfiDisplayAck
@@ -68,16 +66,17 @@ class StreamActivity : ComponentActivity() {
     private var heldShortcuts by mutableStateOf(emptySet<Int>())
     private var closed by mutableStateOf(false)
     private var serviceRequested = false
+    private var resumed by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val connection = pending.takeIf { intent.getLongExtra(HANDOFF, 0) == it?.first }?.second
-        if (connection == null) {
+        val entry = ActiveSessionStore.current
+        if (entry == null) {
             finish()
             return
         }
-        pending = null
-        session = connection
+        active = entry
+        val connection = entry.session
         display = connection.negotiatedDisplay()
         if (display.width.toInt() == 0 || display.height.toInt() == 0) {
             end(true, "主机返回的显示分辨率无效")
@@ -96,27 +95,40 @@ class StreamActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         immersive()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() = end(true)
+            override fun handleOnBackPressed() = returnHome()
         })
+        lifecycleScope.launch {
+            ActiveSessionStore.state.collect {
+                if (!closed && ActiveSessionStore.current !== entry) {
+                    stopRendering()
+                    finish()
+                }
+            }
+        }
         setContent {
             PadDeskTheme {
                 Box(Modifier.fillMaxSize()) {
                     AndroidView(
                         factory = {
-                            StreamView(it, connection, display, mapper, ::streamFailed).also { view -> video = view }
+                            StreamView(it, connection, display, mapper, ::streamFailed).also { view ->
+                                video = view
+                                if (resumed) view.resumeVideo()
+                            }
                         },
                         modifier = Modifier.fillMaxSize(),
                         onRelease = { it.shutdown() },
                     )
-                    Column(
-                        Modifier.align(Alignment.TopEnd)
-                            .windowInsetsPadding(WindowInsets.displayCutout)
-                            .padding(8.dp),
-                        horizontalAlignment = Alignment.End,
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Toolbar()
-                        if (hud && !closed) Diagnostics(connection) { !closed }
+                    if (!closed) {
+                        Column(
+                            Modifier.align(Alignment.TopEnd)
+                                .windowInsetsPadding(WindowInsets.displayCutout)
+                                .padding(8.dp),
+                            horizontalAlignment = Alignment.End,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Toolbar()
+                            if (hud && resumed) Diagnostics(connection) { ActiveSessionStore.current === entry && !closed }
+                        }
                     }
                 }
             }
@@ -125,11 +137,11 @@ class StreamActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (closed || session == null) return
+        if (closed || active == null || active !== ActiveSessionStore.current) return
         immersive()
-        video?.resumeCursor()
+        resumed = true
+        video?.resumeVideo()
         if (serviceRequested) return
-        PadDeskStreamService.onUnavailable = { message -> end(true, message) }
         try {
             startForegroundService(Intent(this, PadDeskStreamService::class.java))
             serviceRequested = true
@@ -140,20 +152,21 @@ class StreamActivity : ComponentActivity() {
     }
 
     override fun onPause() {
-        if (::mapper.isInitialized) mapper.releaseAll()
+        if (!closed && ::mapper.isInitialized) mapper.releaseAll()
         heldShortcuts = emptySet()
-        video?.pauseCursor()
+        resumed = false
+        video?.pauseVideo()
         super.onPause()
     }
 
     override fun onDestroy() {
-        dispose(true)
+        stopRendering()
         super.onDestroy()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && session != null && !closed) immersive()
+        if (hasFocus && active != null && !closed) immersive()
         if (!hasFocus && ::mapper.isInitialized && !closed) {
             mapper.releaseAll()
             heldShortcuts = emptySet()
@@ -178,23 +191,35 @@ class StreamActivity : ComponentActivity() {
 
     private fun end(reclaimNow: Boolean, message: String? = null) {
         if (closed) return
-        dispose(reclaimNow)
+        val entry = active ?: return
+        stopRendering()
         message?.let { Toast.makeText(this, it, Toast.LENGTH_LONG).show() }
+        lifecycleScope.launch {
+            try {
+                ActiveSessionStore.disconnect(entry, reclaimNow)
+            } finally {
+                openHome()
+            }
+        }
+    }
+
+    private fun returnHome() {
+        stopRendering()
+        openHome()
+    }
+
+    private fun openHome() {
+        if (isDestroyed || isFinishing) return
+        startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
         finish()
     }
 
-    private fun dispose(reclaimNow: Boolean) {
+    private fun stopRendering() {
         if (closed) return
         closed = true
+        resumed = false
         if (::mapper.isInitialized) mapper.releaseAll()
         video?.shutdown()
-        val connection = session
-        session = null
-        if (connection != null) {
-            PadDeskStreamService.onUnavailable = null
-            if (serviceRequested) stopService(Intent(this, PadDeskStreamService::class.java))
-            thread(name = "paddesk-disconnect") { connection.closeDisplay(reclaimNow) }
-        }
     }
 
     @Composable
@@ -205,6 +230,8 @@ class StreamActivity : ComponentActivity() {
             shape = MaterialTheme.shapes.medium,
         ) {
             Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
+                TextButton(onClick = ::returnHome) { Text("返回主页") }
+                TextButton(onClick = { end(true) }) { Text("断开") }
                 TextButton(onClick = { expanded = !expanded }) {
                     Text(if (expanded) "收起" else "工具栏")
                 }
@@ -219,7 +246,6 @@ class StreamActivity : ComponentActivity() {
                         mapper.touchpad = touchpad
                     }) { Text(if (touchpad) "触控板" else "触控") }
                     TextButton(onClick = { hud = !hud }) { Text(if (hud) "隐藏 HUD" else "HUD") }
-                    TextButton(onClick = { end(true) }) { Text("断开（回收）") }
                     TextButton(onClick = { end(false) }) { Text("断开（保留 8 秒）") }
                 }
             }
@@ -237,30 +263,18 @@ class StreamActivity : ComponentActivity() {
     }
 
     companion object {
-        private const val HANDOFF = "com.paddesk.client.STREAM_HANDOFF"
-        private var pending: Pair<Long, PadDeskSession>? = null
-        private var nextHandoff = 0L
-
-        internal fun open(activity: Activity, session: PadDeskSession) {
-            val id = ++nextHandoff
-            check(pending == null)
-            pending = id to session
+        internal fun open(activity: Activity) {
+            if (ActiveSessionStore.current == null) return
             try {
-                activity.startActivity(Intent(activity, StreamActivity::class.java).putExtra(HANDOFF, id))
-                Handler(Looper.getMainLooper()).postDelayed({ abandon(id) }, 15_000)
+                activity.startActivity(streamIntent(activity))
             } catch (error: RuntimeException) {
-                abandon(id)
                 Log.w("PadDesk", "Stream Activity launch failed", error)
                 Toast.makeText(activity, "无法打开串流画面", Toast.LENGTH_LONG).show()
             }
         }
 
-        private fun abandon(id: Long) {
-            val handoff = pending ?: return
-            if (handoff.first != id) return
-            pending = null
-            thread(name = "paddesk-abandon") { handoff.second.closeDisplay(true) }
-        }
+        internal fun streamIntent(context: Context) = Intent(context, StreamActivity::class.java)
+            .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
     }
 }
 
@@ -304,11 +318,11 @@ private class StreamView(
     private val videoWidth = display.width.toInt()
     private val videoHeight = display.height.toInt()
     private val surfaceView = TextureView(context)
-    private val videoWorker = Executors.newSingleThreadExecutor { Thread(it, "paddesk-video-feed") }
     private val cursor = CursorOverlayView(context, session, videoWidth, videoHeight)
     private var decoder: VideoDecoder? = null
     private var viewport = VideoViewport.EMPTY
     private var closed = false
+    private var decoding = false
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -337,14 +351,19 @@ private class StreamView(
     override fun onTouchEvent(event: MotionEvent): Boolean = !closed && input.touch(event, viewport)
 
     override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-        if (closed) return
+        if (decoding) startDecoder(texture)
+    }
+
+    private fun startDecoder(texture: SurfaceTexture) {
         texture.setDefaultBufferSize(videoWidth, videoHeight)
         val surface = Surface(texture)
         runCatching {
             surface.setFrameRate(display.refreshHz.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
         }.onFailure { Log.w("PadDesk", "Surface frame-rate vote failed", it) }
-        decoder = VideoDecoder(session, display, surface, videoWorker, onError)
-        resumeCursor()
+        // A fresh decoder requests an IDR when it starts feeding. The shared worker
+        // lets the previous Activity finish its last read before this decoder starts.
+        decoder = VideoDecoder(session, display, surface, ActiveSessionStore.videoDispatcher.executor, onError)
+        cursor.start()
     }
 
     override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
@@ -352,7 +371,7 @@ private class StreamView(
     override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
 
     override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-        pauseCursor()
+        cursor.stop()
         val previous = decoder ?: return true
         decoder = null
         previous.stop()
@@ -361,18 +380,22 @@ private class StreamView(
         return false
     }
 
-    fun resumeCursor() {
-        if (!closed && decoder != null) cursor.start()
+    fun resumeVideo() {
+        if (closed || decoding) return
+        decoding = true
+        if (surfaceView.isAvailable) surfaceView.surfaceTexture?.let(::startDecoder)
     }
 
-    fun pauseCursor() = cursor.stop()
+    fun pauseVideo() {
+        decoding = false
+        cursor.stop()
+        decoder?.stop()
+    }
 
     fun shutdown() {
         if (closed) return
         closed = true
-        pauseCursor()
-        decoder?.stop()
-        videoWorker.shutdown()
+        pauseVideo()
     }
 
     private fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)

@@ -49,17 +49,20 @@ internal data class DisplayPreset(
     )
 }
 
-internal enum class ConnectionWork { IDLE, USB, CANCELING_USB, DISCOVERY, LAN }
+internal enum class ConnectionWork { IDLE, USB, CANCELING_USB, DISCOVERY, LAN, CANCELING_LAN, DISCONNECT }
 internal data class ConnectionState(
     val work: ConnectionWork = ConnectionWork.IDLE,
     val preset: DisplayPreset = DisplayPreset(),
     val address: String = "",
     val linkedHostId: String? = null,
+    val linkedHostName: String? = null,
+    val pairingUri: String = "",
     val hosts: List<FfiDiscoveredHost> = emptyList(),
     val discovered: Boolean = false,
     val error: String? = null,
     val ready: Boolean = false,
     val pairingHost: String? = null,
+    val connecting: LanTarget? = null,
 )
 
 internal class ConnectionModel(app: Application) : AndroidViewModel(app) {
@@ -82,10 +85,9 @@ internal class ConnectionModel(app: Application) : AndroidViewModel(app) {
         ),
     )
     val state = mutable.asStateFlow()
-    private var pending: PadDeskSession? = null
+    val activeSession = ActiveSessionStore.state
     private var pinAnswer: CompletableDeferred<String?>? = null
     private var disposed = false
-    private var canceling = false
 
     fun preset(preset: DisplayPreset) {
         mutable.update { it.copy(preset = preset) }
@@ -98,118 +100,175 @@ internal class ConnectionModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun address(value: String) {
-        mutable.update { it.copy(address = value, linkedHostId = null) }
+        mutable.update { it.copy(address = value, linkedHostId = null, linkedHostName = null, pairingUri = "") }
     }
 
-    fun pairingLink(address: String, hostId: String) {
-        mutable.update { it.copy(address = address, linkedHostId = hostId, error = null) }
+    fun pairingLink(uri: String, connect: Boolean = false) {
+        val target = parsePairingLink(uri)
+        if (state.value.work != ConnectionWork.IDLE) {
+            showError("请先完成或取消当前连接操作。")
+            return
+        }
+        if (target == null) {
+            mutable.update { it.copy(pairingUri = uri, linkedHostId = null, linkedHostName = null) }
+            if (connect) showError("配对链接无效，请从 PadDesk Host 重新获取。")
+            return
+        }
+        mutable.update {
+            it.copy(
+                address = target.address, linkedHostId = target.hostId, linkedHostName = target.name,
+                pairingUri = uri, error = null,
+            )
+        }
+        if (connect) connectLan(target.address, target.hostId, target.name)
     }
 
-    fun invalidPairingLink() {
-        mutable.update { it.copy(error = "配对链接无效，请从 PadDesk Host 重新获取。") }
+    fun showError(message: String) {
+        mutable.update { it.copy(error = message) }
     }
 
     fun answerPin(pin: String?) {
         pinAnswer?.complete(pin)
     }
 
-    fun discover() = runOperation(ConnectionWork.DISCOVERY) { client ->
-        val wifi = getApplication<Application>().getSystemService(WifiManager::class.java)
-        val multicast = wifi?.createMulticastLock("paddesk-discovery")
-        multicast?.acquire()
-        try {
-            val hosts = client.discoverHosts(1500u)
-            mutable.update { it.copy(hosts = hosts, discovered = true) }
-        } finally {
-            multicast?.release()
+    fun discover() = runOperation(ConnectionWork.DISCOVERY) {
+        val hosts = withContext(Dispatchers.IO) {
+            val wifi = getApplication<Application>().getSystemService(WifiManager::class.java)
+            val multicast = wifi?.createMulticastLock("paddesk-discovery")
+            multicast?.acquire()
+            try {
+                nativeClient.value.discoverHosts(1500u)
+            } finally {
+                multicast?.release()
+            }
         }
+        mutable.update { it.copy(hosts = hosts, discovered = true) }
         null
     }
 
-    fun listenUsb() = runOperation(ConnectionWork.USB) { client ->
-        client.listenUsbAbstract("paddesk_usb", state.value.preset.request())
+    fun listenUsb() = runOperation(ConnectionWork.USB) {
+        ActiveSessionStore.disconnect()
+        if (!disposed && state.value.work == ConnectionWork.USB) {
+            withContext(Dispatchers.IO) {
+                nativeClient.value.listenUsbAbstract("paddesk_usb", state.value.preset.request())
+            }
+        } else null
     }
 
-    fun connectLan(address: String, hostId: String?, pin: String? = null) {
+    fun connectLan(address: String, hostId: String?, name: String? = null) {
+        if (disposed || state.value.work != ConnectionWork.IDLE || state.value.ready) return
         val expectedHostId = hostId ?: prefs.getString("host_id", null).takeIf {
             address == prefs.getString("address", null)
         }
-        runOperation(ConnectionWork.LAN) { client ->
+        val target = LanTarget(address, expectedHostId, name)
+        val active = activeSession.value
+        if (active != null && !active.isUsb && target.matches(active.hostIdHex, active.address)) {
+            mutable.update { it.copy(ready = true, error = null) }
+            return
+        }
+        runOperation(ConnectionWork.LAN, target) {
+            ActiveSessionStore.disconnect()
+            if (disposed || state.value.work != ConnectionWork.LAN) return@runOperation null
             val provider = object : PairingPinProvider {
                 override fun requestPin(hostName: String): String? = runBlocking(Dispatchers.Main) {
-                    if (disposed) return@runBlocking null
+                    val operation = state.value
+                    if (disposed || operation.work != ConnectionWork.LAN || operation.connecting !== target) {
+                        return@runBlocking null
+                    }
                     val answer = CompletableDeferred<String?>()
                     pinAnswer = answer
                     mutable.update { it.copy(pairingHost = hostName) }
                     try {
                         withTimeoutOrNull(45_000) { answer.await() }
                     } finally {
-                        pinAnswer = null
-                        mutable.update { it.copy(pairingHost = null) }
+                        if (pinAnswer === answer) {
+                            pinAnswer = null
+                            mutable.update { it.copy(pairingHost = null) }
+                        }
                     }
                 }
             }
-            val session = client.connectLan(address, expectedHostId, pin, provider, state.value.preset.request())
-            prefs.edit().putString("address", address).putString("host_id", expectedHostId).apply()
-            mutable.update { it.copy(address = address) }
-            session
-        }
-    }
-
-    fun cancelUsb() {
-        if (state.value.work != ConnectionWork.USB) return
-        canceling = true
-        mutable.update { it.copy(work = ConnectionWork.CANCELING_USB) }
-        scope.launch {
-            // FFI only cancels an already registered listener. Retry across thread startup.
-            while (state.value.work == ConnectionWork.CANCELING_USB) {
-                if (nativeClient.isInitialized()) nativeClient.value.cancelUsbListen()
-                delay(50)
+            withContext(Dispatchers.IO) {
+                nativeClient.value.connectLan(address, expectedHostId, null, provider, state.value.preset.request())
             }
         }
     }
 
-    fun takeSession(): PadDeskSession? {
-        val session = pending
-        pending = null
+    fun cancelUsb() = cancel(ConnectionWork.USB, ConnectionWork.CANCELING_USB, PadDeskClient::cancelUsbListen)
+
+    fun cancelLan() = cancel(ConnectionWork.LAN, ConnectionWork.CANCELING_LAN, PadDeskClient::cancelLanConnect)
+
+    private fun cancel(work: ConnectionWork, canceling: ConnectionWork, signal: (PadDeskClient) -> Unit) {
+        if (state.value.work != work) return
+        mutable.update { it.copy(work = canceling) }
+        if (nativeClient.isInitialized()) signal(nativeClient.value)
+        answerPin(null)
+        scope.launch {
+            // The call may have reached Kotlin before the native operation registered its cancellation.
+            while (state.value.work == canceling) {
+                delay(50)
+                if (state.value.work == canceling && nativeClient.isInitialized()) signal(nativeClient.value)
+            }
+        }
+    }
+
+    fun consumeStreamRequest() {
         mutable.update { it.copy(ready = false) }
-        return session
+    }
+
+    fun disconnect() = runOperation(ConnectionWork.DISCONNECT) {
+        ActiveSessionStore.disconnect()
+        null
     }
 
     private fun runOperation(
         work: ConnectionWork,
-        operation: (PadDeskClient) -> PadDeskSession?,
+        target: LanTarget? = null,
+        operation: suspend () -> PadDeskSession?,
     ) {
-        if (disposed || pending != null || state.value.work != ConnectionWork.IDLE) return
-        mutable.update { it.copy(work = work, error = null) }
+        if (disposed || state.value.ready || state.value.work != ConnectionWork.IDLE) return
+        mutable.update { it.copy(work = work, error = null, connecting = target) }
         scope.launch {
+            var ready = false
             try {
-                val session = withContext(Dispatchers.IO) { operation(nativeClient.value) }
+                val session = operation()
                 if (session != null) {
-                    if (disposed || canceling) {
-                        withContext(Dispatchers.IO) { session.closeDisplay(true) }
-                    } else {
-                        pending = session
-                        scope.launch {
-                            delay(5_000)
-                            if (pending === session) {
-                                takeSession()
-                                withContext(Dispatchers.IO) { session.closeDisplay(true) }
+                    try {
+                        val active = ActiveSession(session, session.sessionInfo())
+                        if (!disposed && state.value.work == work) ready = ActiveSessionStore.publish(active)
+                        if (ready && target != null) {
+                            prefs.edit().putString("address", target.address)
+                                .putString("host_id", active.meta.hostIdHex).apply()
+                            mutable.update { current ->
+                                val sameLink = current.address == target.address && current.linkedHostId == target.hostId
+                                current.copy(
+                                    address = target.address, linkedHostId = target.hostId, linkedHostName = target.name,
+                                    pairingUri = current.pairingUri.takeIf { sameLink }.orEmpty(),
+                                )
                             }
                         }
+                    } finally {
+                        if (!ready) withContext(Dispatchers.IO) { session.closeDisplay(true) }
                     }
                 }
             } catch (error: Exception) {
-                if (!disposed && !canceling && error !is FfiException.UsbListenCanceled) {
+                if (!disposed && state.value.work == work &&
+                    error !is FfiException.UsbListenCanceled && error !is FfiException.Cancelled) {
                     val message = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
-                    mutable.update { it.copy(error = message.removePrefix("reason=")) }
+                    showError(when {
+                        work != ConnectionWork.LAN -> message.removePrefix("reason=")
+                        "QUIC connection" in message && "timed out" in message ->
+                            "连接 ${target?.address} 超时（8 秒）。请确认两台设备在同一局域网，Windows 防火墙允许入站 UDP 47890。"
+                        "pairing PIN was not provided" in message -> "配对已取消或等待 PIN 超时。"
+                        "negotiation or pairing" in message && "timed out" in message -> "主机协商或配对超时，请重试。"
+                        else -> "局域网连接失败：${message.removePrefix("reason=").removePrefix("LAN connection failed: ")}"
+                    })
                 }
             } catch (error: LinkageError) {
                 Log.e("PadDesk", "Native client initialization failed", error)
                 mutable.update { it.copy(error = "无法加载 PadDesk 原生库") }
             } finally {
-                canceling = false
-                mutable.update { it.copy(work = ConnectionWork.IDLE, ready = pending != null) }
+                mutable.update { it.copy(work = ConnectionWork.IDLE, ready = ready, connecting = null, pairingHost = null) }
                 if (disposed) closeClient()
             }
         }
@@ -219,17 +278,16 @@ internal class ConnectionModel(app: Application) : AndroidViewModel(app) {
         disposed = true
         answerPin(null)
         cancelUsb()
+        cancelLan()
         if (state.value.work == ConnectionWork.IDLE) closeClient()
         super.onCleared()
     }
 
     private fun closeClient() {
-        val session = takeSession()
         scope.launch(Dispatchers.IO) {
             try {
-                session?.closeDisplay(true)
-            } finally {
                 if (nativeClient.isInitialized()) nativeClient.value.close()
+            } finally {
                 scope.cancel()
             }
         }

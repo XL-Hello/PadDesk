@@ -660,6 +660,8 @@ internal object IntegrityCheckingUniffiLib {
         uniffiCheckContractApiVersion(this)
         uniffiCheckApiChecksums(this)
     }
+    external fun uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_lan_connect(
+    ): Int
     external fun uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_usb_listen(
     ): Int
     external fun uniffi_pad_desk_client_checksum_method_paddeskclient_connect_lan(
@@ -687,6 +689,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_pad_desk_client_checksum_method_paddesksession_send_mouse_event(
     ): Int
     external fun uniffi_pad_desk_client_checksum_method_paddesksession_send_touch_frame(
+    ): Int
+    external fun uniffi_pad_desk_client_checksum_method_paddesksession_session_info(
     ): Int
     external fun uniffi_pad_desk_client_checksum_constructor_paddeskclient_new(
     ): Int
@@ -717,6 +721,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_pad_desk_client_fn_constructor_paddeskclient_new(`stateDir`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): Long
+    external fun uniffi_pad_desk_client_fn_method_paddeskclient_cancel_lan_connect(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
     external fun uniffi_pad_desk_client_fn_method_paddeskclient_cancel_usb_listen(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
     external fun uniffi_pad_desk_client_fn_method_paddeskclient_connect_lan(`ptr`: Long,`address`: RustBuffer.ByValue,`expectedHostIdHex`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,`pinProvider`: RustBuffer.ByValue,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
@@ -749,6 +755,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_pad_desk_client_fn_method_paddesksession_send_touch_frame(`ptr`: Long,`seq`: Short,`clientTsUs`: Int,`points`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
+    external fun uniffi_pad_desk_client_fn_method_paddesksession_session_info(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
+    ): RustBuffer.ByValue
     external fun uniffi_pad_desk_client_fn_init_callback_vtable_pairingpinprovider(`vtable`: UniffiVTableCallbackInterfacePairingPinProvider,
     ): Unit
     external fun ffi_pad_desk_client_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus,
@@ -870,6 +878,9 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_lan_connect() != 53256) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_usb_listen() != 14468) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -912,10 +923,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pad_desk_client_checksum_method_paddesksession_send_touch_frame() != 63880) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_pad_desk_client_checksum_method_paddesksession_session_info() != 33143) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_pad_desk_client_checksum_constructor_paddeskclient_new() != 557) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pad_desk_client_checksum_method_pairingpinprovider_request_pin() != 232) {
+    if (lib.uniffi_pad_desk_client_checksum_method_pairingpinprovider_request_pin() != 55731) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1430,6 +1444,11 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
 public interface PadDeskClientInterface {
 
     /**
+     * Cancels the active LAN attempt from another thread. Safe to call while idle.
+     */
+    fun `cancelLanConnect`()
+
+    /**
      * Wakes a pending USB listen from another thread. Safe to call while idle.
      */
     fun `cancelUsbListen`()
@@ -1558,6 +1577,21 @@ open class PadDeskClient: Disposable, AutoCloseable, PadDeskClientInterface
             UniffiLib.uniffi_pad_desk_client_fn_clone_paddeskclient(handle, status)
         }
     }
+
+
+    /**
+     * Cancels the active LAN attempt from another thread. Safe to call while idle.
+     */override fun `cancelLanConnect`()
+        =
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_pad_desk_client_fn_method_paddeskclient_cancel_lan_connect(
+        it,
+        _status)
+}
+    }
+
+
 
 
     /**
@@ -1787,6 +1821,8 @@ public interface PadDeskSessionInterface {
     fun `sendMouseEvent`(`seq`: kotlin.UShort, `relative`: kotlin.Boolean, `buttons`: kotlin.UByte, `x`: kotlin.Short, `y`: kotlin.Short, `wheelV`: kotlin.Short, `wheelH`: kotlin.Short, `clientTsUs`: kotlin.UInt)
 
     fun `sendTouchFrame`(`seq`: kotlin.UShort, `clientTsUs`: kotlin.UInt, `points`: List<FfiTouchPoint>)
+
+    fun `sessionInfo`(): FfiSessionInfo
 
     companion object
 }
@@ -2022,6 +2058,19 @@ open class PadDeskSession: Disposable, AutoCloseable, PadDeskSessionInterface
 }
     }
 
+
+
+    override fun `sessionInfo`(): FfiSessionInfo {
+            return FfiConverterTypeFfiSessionInfo.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_pad_desk_client_fn_method_paddesksession_session_info(
+        it,
+        _status)
+}
+    }
+    )
+    }
 
 
 
@@ -2369,6 +2418,54 @@ public object FfiConverterTypeFfiHudStats: FfiConverterRustBuffer<FfiHudStats> {
 
 
 
+data class FfiSessionInfo (
+    var `hostIdHex`: kotlin.String
+    ,
+    var `hostName`: kotlin.String
+    ,
+    var `address`: kotlin.String
+    ,
+    var `isUsb`: kotlin.Boolean
+
+){
+
+
+
+
+
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSessionInfo: FfiConverterRustBuffer<FfiSessionInfo> {
+    override fun read(buf: ByteBuffer): FfiSessionInfo {
+        return FfiSessionInfo(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSessionInfo) = (
+            FfiConverterString.allocationSize(value.`hostIdHex`) +
+            FfiConverterString.allocationSize(value.`hostName`) +
+            FfiConverterString.allocationSize(value.`address`) +
+            FfiConverterBoolean.allocationSize(value.`isUsb`)
+    )
+
+    override fun write(value: FfiSessionInfo, buf: ByteBuffer) {
+            FfiConverterString.write(value.`hostIdHex`, buf)
+            FfiConverterString.write(value.`hostName`, buf)
+            FfiConverterString.write(value.`address`, buf)
+            FfiConverterBoolean.write(value.`isUsb`, buf)
+    }
+}
+
+
+
 data class FfiTouchPoint (
     var `pointerId`: kotlin.UByte
     ,
@@ -2540,6 +2637,18 @@ sealed class FfiException: kotlin.Exception() {
             get() = "reason=${ `reason` }"
     }
 
+    class LanConnectInProgress(
+        ) : FfiException() {
+        override val message
+            get() = ""
+    }
+
+    class Cancelled(
+        ) : FfiException() {
+        override val message
+            get() = ""
+    }
+
 
 
 
@@ -2570,6 +2679,8 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
             7 -> FfiException.Operation(
                 FfiConverterString.read(buf),
                 )
+            8 -> FfiException.LanConnectInProgress()
+            9 -> FfiException.Cancelled()
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
     }
@@ -2606,6 +2717,14 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 4UL
                 + FfiConverterString.allocationSize(value.`reason`)
             )
+            is FfiException.LanConnectInProgress -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
+            is FfiException.Cancelled -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+            )
         }
     }
 
@@ -2641,6 +2760,14 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
                 FfiConverterString.write(value.`reason`, buf)
                 Unit
             }
+            is FfiException.LanConnectInProgress -> {
+                buf.putInt(8)
+                Unit
+            }
+            is FfiException.Cancelled -> {
+                buf.putInt(9)
+                Unit
+            }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 
@@ -2652,6 +2779,10 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
 
 public interface PairingPinProvider {
 
+    /**
+     * Return None when dismissing the PIN prompt. The caller should dismiss the prompt
+     * when the connection attempt ends, including on cancellation or timeout.
+     */
     fun `requestPin`(`hostName`: kotlin.String): kotlin.String?
 
     companion object
