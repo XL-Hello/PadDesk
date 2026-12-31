@@ -56,6 +56,31 @@ Clean standby home screen that reports native resolution, refresh-rate ceiling, 
 
 ---
 
+## Comparison with Alternatives
+
+Here is an objective overview comparing PadDesk with popular virtual display and streaming tools from an everyday productivity perspective:
+
+| Dimension | **PadDesk (This Project)** | **spacedesk** | **SuperDisplay** | **Sunshine + Moonlight** |
+| --- | --- | --- | --- | --- |
+| **Primary Focus** | Open-source low-latency productivity second screen | General multi-platform virtual display | Android wired second screen & drawing tablet | High-performance remote desktop & game streaming |
+| **License & Pricing** | Fully open-source & free (MIT / Apache-2.0) | Closed-source, freemium with licensing prompts | Closed-source, paid | Open-source & free |
+| **Core Pipeline** | Rust + zero-copy DXGI / WMF hardware encoding | Closed-source C++ driver & engine | Closed-source driver & engine | C++ with multi-vendor hardware encoders |
+| **Connectivity** | USB + LAN (with offline QR check-in fallback) | LAN / USB | USB-first (Wi-Fi secondary) | LAN & Internet / WAN |
+| **Display & Quality Control** | Host-driven per-device resolution/Hz/codec/bitrate with live mid-session apply | Simplified presets, limited bitrate/codec tuning | Adjustable resolution/Hz, tuned for pen input | Rich bitrate/codec controls, primarily single-screen |
+| **Virtual Display Lifecycle** | Bundled silent open-source VDD install + automatic display reclaim on disconnect | Built-in virtual display driver | Built-in virtual display driver | Requires separate virtual display & display-switch setup |
+| **Platform Coverage** | Windows Host + Android / Windows clients | Very broad (iOS / Android / Windows / Web) | Windows Host + Android client | Very broad (Win / macOS / Linux / iOS / Android) |
+| **Stylus Pressure / Audio** | Planned (currently focused on dual-screen productivity, mouse/keyboard & touch) | Basic touch / audio supported | **Standout**: mature pressure, tilt & palm rejection | **Standout**: low-latency audio & gamepad support |
+
+### When to Choose PadDesk vs. Alternatives
+
+- **Choose PadDesk** if you use **Windows + an Android tablet** for **coding, reading, and office dual-screen workflows**, and want a free, open-source, portable app with host-side quality control, live reconfiguration, no artificial LAN caps, and clutter-free full-screen touch controls.
+- **Consider Alternatives** if you need:
+  - **iPad / iOS** or browser-based displays → **spacedesk**;
+  - **Pressure- and tilt-sensitive stylus drawing** today → **SuperDisplay**;
+  - **Internet / WAN remote gaming with audio & gamepads** → **Sunshine + Moonlight**.
+
+---
+
 ## System Requirements
 
 | Component | Requirements | Notes |
