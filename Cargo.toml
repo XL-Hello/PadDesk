@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/paddesk-protocol"]
+members = ["crates/paddesk-protocol", "crates/paddesk-display"]
 resolver = "2"
 
 [workspace.package]
