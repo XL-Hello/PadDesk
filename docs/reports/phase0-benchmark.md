@@ -2,7 +2,7 @@
 
 > **报告日期**：2026-12-31  
 > **验收基线 Commit**：`7445175`（`main` 分支，已完成 T0–T6-Fix 全部 9 个 crate 开发与独立审查修复）  
-> **上游文档**：[requirements-research.md](file:///D:/WTSD/paddesk/docs/requirements-research.md) · [architecture-and-protocol.md](file:///D:/WTSD/paddesk/docs/architecture-and-protocol.md) · [phase0-plan.md](file:///D:/WTSD/paddesk/docs/phase0-plan.md)
+> **上游文档**：[requirements-research.md](../design/requirements-research.md) · [architecture-and-protocol.md](../design/architecture-and-protocol.md) · [phase0-plan.md](../plans/phase0-plan.md)
 
 ---
 

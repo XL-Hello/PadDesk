@@ -29,15 +29,15 @@
 
 ### 静默安装（自动弹出一次 UAC 提权）
 ```powershell
-powershell -ExecutionPolicy Bypass -File D:\WTSD\paddesk\drivers\vdd\install-vdd.ps1
+powershell -ExecutionPolicy Bypass -File .\drivers\vdd\install-vdd.ps1
 ```
 若已处于管理员终端（或由未来 Tauri/MSI 安装包以管理员权限静默调用）：
 ```powershell
-powershell -ExecutionPolicy Bypass -File D:\WTSD\paddesk\drivers\vdd\install-vdd.ps1 -Silent -NoElevate
+powershell -ExecutionPolicy Bypass -File .\drivers\vdd\install-vdd.ps1 -Silent -NoElevate
 ```
 
 ### 静默卸载（清理 `Root\MttVDD` 设备与驱动存储包）
 ```powershell
-powershell -ExecutionPolicy Bypass -File D:\WTSD\paddesk\drivers\vdd\uninstall-vdd.ps1
+powershell -ExecutionPolicy Bypass -File .\drivers\vdd\uninstall-vdd.ps1
 ```
 如需连同 `C:\VirtualDisplayDriver\` 配置目录一并删除，追加 `-RemoveConfigDir`。

@@ -2,7 +2,7 @@
 
 > **文档版本**：v1.1（需求范围与目标硬件基线已锁定，待审核）  
 > **创建/更新日期**：2026-12-31  
-> **目标仓库**：`D:\WTSD\paddesk`  
+> **目标仓库**：`PadDesk`  
 > **项目性质**：个人自用 / 开源项目（推荐 `MIT OR Apache-2.0` 双协议）  
 > **文档用途**：作为 PadDesk 项目的正式需求基线与技术可行性调研规格书；经审核通过后，将直接作为后续《系统架构与通信协议设计文档》及 Phase 0 PoC 开发的输入依据。
 
@@ -248,16 +248,19 @@ flowchart LR
     LAN <==> CORE
 ```
 
-### 7.2 Cargo Workspace 结构规划（`D:\WTSD\paddesk`）
+### 7.2 Cargo Workspace 结构规划（`PadDesk`）
 
 ```text
-D:\WTSD\paddesk/
+PadDesk/
 ├── Cargo.toml                      # Rust Workspace 根配置
 ├── LICENSE-MIT / LICENSE-APACHE    # 双开源协议
 ├── docs/
-│   ├── requirements-research.md    # 本文档：软件需求调研文档
-│   ├── architecture.md             # 下一步：详细系统架构设计
-│   └── protocol.md                 # 下一步：二进制通信与控制协议规范
+│   ├── design/
+│   │   ├── requirements-research.md        # 本文档：软件需求调研文档
+│   │   ├── architecture-and-protocol.md    # 详细系统架构与通信协议设计
+│   │   └── ui-guide.md                     # 跨端薄荷青 UI 设计规范
+│   ├── plans/                              # 阶段任务编排计划
+│   └── reports/                            # 压测与验收报告
 ├── crates/
 │   ├── paddesk-protocol/           # 协议消息、能力协商、视频分片头、触控/键鼠/光标结构
 │   ├── paddesk-transport/          # 统一 Transport Trait：QUIC (quinn)、USB (nusb)、mDNS、FEC

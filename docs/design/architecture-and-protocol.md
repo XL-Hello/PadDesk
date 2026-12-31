@@ -2,8 +2,8 @@
 
 > **文档版本**：v1.0  
 > **创建日期**：2026-12-31  
-> **上游基线**：[requirements-research.md](file:///D:/WTSD/paddesk/docs/requirements-research.md)（v1.1）  
-> **目标仓库**：`D:\WTSD\paddesk`  
+> **上游基线**：[requirements-research.md](./requirements-research.md)（v1.1）  
+> **目标仓库**：`PadDesk`  
 > **硬件基线**：Intel CPU（含核显 iGPU）Windows 10/11 宿主机 + 小米 Pad 6 Pro（骁龙 8+ Gen 1 / 2880×1800 / USB 3.2 Gen 1） + Windows 桌面端  
 > **文档用途**：定义 PadDesk 的系统分层架构、线程并发模型、零拷贝 GPU 流水线、开源虚拟屏抽象层、双端客户端架构及字节级二进制通信协议，直接指导 Phase 0 PoC 与 Phase 1 MVP 编码实现。
 
@@ -532,7 +532,7 @@ sequenceDiagram
 
 经你审核本设计文档无异议后，**Phase 0（2–3 周技术验证）** 将按以下顺序落地代码骨架并跑出实测数据：
 
-1. **Workspace 脚手架初始化**：创建 `D:\WTSD\paddesk` Cargo Workspace 与 `paddesk-protocol`、`paddesk-display`、`paddesk-capture`、`paddesk-codec`、`paddesk-transport`、`paddesk-client-core`、`paddesk-client-desktop` 基础结构。
+1. **Workspace 脚手架初始化**：创建 PadDesk Cargo Workspace 与 `paddesk-protocol`、`paddesk-display`、`paddesk-capture`、`paddesk-codec`、`paddesk-transport`、`paddesk-client-core`、`paddesk-client-desktop` 基础结构。
 2. **微基准 1（采集 + Intel QSV 零拷贝编码验证）**：在你的 Intel 集显 PC 上运行本地基准工具，验证 `DXGI → D3D11 NV12 → WMF Intel QSV (HEVC/H.264)` 零拷贝闭环，实测 `1920×1200@60` 与 `2880×1800@60` 编码耗时与 CPU 占用。
 3. **微基准 2（开源 VDD 抽象层闭环）**：跑通 `VddBackend` 启用虚拟屏、`SetDisplayConfig` 设 `2880×1800` / `1920×1200` 扩展屏、以及断连/崩溃后自动回收窗口。
 4. **端到端环回推流 PoC（Host ⇄ Windows Desktop Client）**：通过 `quinn` QUIC Datagram + 光标分离 + 原生多点触控/键鼠注入跑通完整串流闭环，输出 Phase 0 延迟与画质对比报告。

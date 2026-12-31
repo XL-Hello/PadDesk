@@ -3,9 +3,11 @@
 ## 1. Project Overview & Source of Truth
 - **PadDesk** is an ultra-low-latency Rust virtual display & remote interaction system targeting **Windows 10/11 (Intel iGPU priority) Host** + **Android (Xiaomi Pad 6 Pro) & Windows Desktop Clients** over **USB** and **LAN**.
 - Authoritative design documents:
-  - Requirements: `docs/requirements-research.md`
-  - Architecture & Protocol: `docs/architecture-and-protocol.md`
-  - Phase 0 Plan: `docs/phase0-plan.md`
+  - Requirements: `docs/design/requirements-research.md`
+  - Architecture & Protocol: `docs/design/architecture-and-protocol.md`
+  - UI Design Guide: `docs/design/ui-guide.md`
+  - Phase 0 / Phase 1 Plans: `docs/plans/phase0-plan.md`, `docs/plans/phase1-plan.md`
+  - Benchmark Report: `docs/reports/phase0-benchmark.md`
   - Vendored Open-Source VDD (`MttVDD 26.12.3.103`): `drivers/vdd/README.md`
 
 ## 2. Hard Architectural Invariants (DO NOT VIOLATE)
