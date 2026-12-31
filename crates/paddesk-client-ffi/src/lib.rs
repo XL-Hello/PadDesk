@@ -30,6 +30,11 @@ pub use records::{
 
 uniffi::setup_scaffolding!();
 
+#[uniffi::export(callback_interface)]
+pub trait PairingPinProvider: Send + Sync {
+    fn request_pin(&self, host_name: String) -> Option<String>;
+}
+
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum FfiError {
     #[error("invalid argument: {reason}")]
@@ -113,6 +118,7 @@ impl PadDeskClient {
         address: String,
         expected_host_id_hex: Option<String>,
         pin: Option<String>,
+        pin_provider: Option<Box<dyn PairingPinProvider>>,
         req: FfiDisplayReq,
     ) -> Result<Arc<PadDeskSession>, FfiError> {
         let config = ClientConfig {
@@ -131,7 +137,16 @@ impl PadDeskClient {
         };
         let client = self
             .runtime
-            .block_on(paddesk_client_core::connect_lan(&self.state_dir, config))
+            .block_on(Client::connect_with_pin_provider(
+                &self.state_dir,
+                config,
+                move |host_name| async move {
+                    let pin = pin_provider
+                        .and_then(|provider| provider.request_pin(host_name))
+                        .ok_or_else(|| std::io::Error::other("pairing PIN was not provided"))?;
+                    Ok(pin)
+                },
+            ))
             .map_err(|error| {
                 FfiError::operation(format_args!("LAN connection failed: {error:#}"))
             })?;

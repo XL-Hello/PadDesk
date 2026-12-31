@@ -81,7 +81,7 @@ pub async fn serve_usb_tunnel(
             None,
             &identity,
             hello,
-            || async {
+            |_| async {
                 bail!("the physical USB link does not use a LAN pairing PIN");
             },
             epoch,
@@ -278,6 +278,14 @@ impl Client {
         config: ClientConfig,
         request_pin: impl FnOnce() -> F,
     ) -> Result<Self> {
+        Self::connect_with_pin_provider(path, config, |_| request_pin()).await
+    }
+
+    pub async fn connect_with_pin_provider<F: Future<Output = Result<String>>>(
+        path: &Path,
+        config: ClientConfig,
+        request_pin: impl FnOnce(String) -> F,
+    ) -> Result<Self> {
         let epoch = Instant::now();
         std::fs::create_dir_all(path)?;
         let identity = Arc::new(Identity::load_or_create(path.join("identity.toml"))?);
@@ -312,7 +320,7 @@ impl Client {
         transport: Option<QuicTransport>,
         identity: &Identity,
         config: ClientOffer,
-        request_pin: impl FnOnce() -> F,
+        request_pin: impl FnOnce(String) -> F,
         epoch: Instant,
     ) -> Result<Self> {
         let sender = session.sender();
@@ -360,7 +368,7 @@ impl Client {
                     };
                     let pin = match config.pin {
                         Some(pin) => pin,
-                        None => request_pin().await?,
+                        None => request_pin(server.host_name).await?,
                     };
                     let proof = lan.answer_pairing(&challenge, pin.trim())?;
                     sender

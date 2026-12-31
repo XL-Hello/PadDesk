@@ -1,5 +1,6 @@
 use std::{env, path::PathBuf};
 
+use paddesk_display::{VddBackend, VirtualDisplayBackend};
 use paddesk_host::{
     Backend, CodecId, ConnectedClient, DisplayPreset, HostConfig, HostController, LinkType,
     PairingRequest, UsbAndroidDevice,
@@ -11,6 +12,12 @@ use tokio::sync::Mutex;
 use crate::driver::Diagnostics;
 
 pub type AppState = Mutex<Service>;
+
+#[derive(Default)]
+pub struct PanelLifecycle {
+    pub window_closing: bool,
+    pub pending_reopen: bool,
+}
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -156,6 +163,47 @@ impl Service {
         self.host.as_ref().filter(|host| host.snapshot().running)
     }
 
+    pub async fn cleanup_displays(&mut self, stop_host: bool) -> Result<(), String> {
+        let mut errors = Vec::new();
+        if let Some(host) = &self.host {
+            if !stop_host && host.snapshot().running {
+                if let Err(error) = host.reclaim_display_now().await {
+                    errors.push(format!("回收虚拟屏失败：{error:#}"));
+                    // A failed reclaim ends the engine. Observe its terminal cleanup before
+                    // recovering a marker that still belongs to this process.
+                    if let Err(error) = host.shutdown().await {
+                        errors.push(format!("服务清理失败：{error:#}"));
+                    }
+                }
+            } else if let Err(error) = host.shutdown().await {
+                errors.push(format!("服务清理失败：{error:#}"));
+            }
+        }
+        let stopped = self.running_host().is_none();
+        if stopped {
+            self.host = None;
+        }
+        let result = tauri::async_runtime::spawn_blocking(move || {
+            let mut backend = VddBackend::default();
+            if stopped {
+                backend.cleanup_orphans_after_shutdown()
+            } else {
+                backend.cleanup_orphans()
+            }
+        })
+        .await;
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => errors.push(format!("回收遗留虚拟屏失败：{error:#}")),
+            Err(error) => errors.push(format!("回收任务失败：{error}")),
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
+    }
+
     pub fn view(&mut self) -> Snapshot {
         self.sequence += 1;
         let host = self.host.as_ref().map(HostController::snapshot);
@@ -202,7 +250,16 @@ impl Service {
             error: self
                 .notice
                 .clone()
-                .or_else(|| host.and_then(|host| host.error))
+                .or_else(|| {
+                    let host = host?;
+                    match (host.error, host.reclaim_error) {
+                        (Some(error), Some(reclaim)) => {
+                            Some(format!("{error}\n回收虚拟屏失败：{reclaim}"))
+                        }
+                        (None, Some(reclaim)) => Some(format!("回收虚拟屏失败：{reclaim}")),
+                        (error, None) => error,
+                    }
+                })
                 .or(trust_error),
         }
     }

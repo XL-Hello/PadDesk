@@ -242,6 +242,7 @@ pub async fn start(config: HostConfig) -> Result<(HostController, HostEventRx)> 
         trusted_devices: trust.device_ids()?,
         display_preset: preset,
         error: None,
+        reclaim_error: None,
     });
     let state = Arc::new(Shared {
         snapshot,
@@ -284,12 +285,13 @@ pub async fn start(config: HostConfig) -> Result<(HostController, HostEventRx)> 
             _ = usb => unreachable!("USB discovery lifetime is bound to host"),
         };
         let reclaim = reclaim_with_retry(&mut display).await;
-        let result = result.and(reclaim);
+        drop(display);
         host.state.snapshot.send_modify(|state| {
             state.running = false;
             state.connected_client = None;
             state.pairing_request = None;
             state.error = result.err().map(|error| format!("{error:#}"));
+            state.reclaim_error = reclaim.err().map(|error| format!("{error:#}"));
         });
     });
     Ok((controller, events))
@@ -1309,6 +1311,7 @@ mod tests {
                 codec: config.codec,
             },
             error: None,
+            reclaim_error: None,
         });
         Engine {
             config,

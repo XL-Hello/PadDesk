@@ -1,6 +1,9 @@
 package com.paddesk.client
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import java.net.URI
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -52,6 +55,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (savedInstanceState == null) handlePairingIntent(intent)
         setContent {
             PadDeskTheme {
                 val state by connections.state.collectAsStateWithLifecycle()
@@ -64,6 +68,23 @@ class MainActivity : ComponentActivity() {
                     if (state.ready) connections.takeSession()?.let { StreamActivity.open(this@MainActivity, it) }
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handlePairingIntent(intent)
+    }
+
+    private fun handlePairingIntent(intent: Intent) {
+        if (intent.action != Intent.ACTION_VIEW) return
+        val target = parsePairingLink(intent.dataString.orEmpty())
+        if (target == null) {
+            connections.invalidPairingLink()
+        } else {
+            connections.pairingLink(target.address, target.hostId)
+            connections.connectLan(target.address, target.hostId)
         }
     }
 }
@@ -80,11 +101,24 @@ internal fun PadDeskTheme(content: @Composable () -> Unit) {
     )
 }
 
-private data class LanTarget(val address: String, val hostId: String?)
+private data class LanTarget(val address: String, val hostId: String, val name: String?)
+
+private fun parsePairingLink(text: String): LanTarget? = runCatching {
+    val link = text.trim()
+    val uri = URI(link)
+    val host = requireNotNull(uri.host)
+    require(uri.scheme.equals("paddesk", ignoreCase = true) && uri.port in 1..65535)
+    require(uri.userInfo == null && uri.fragment == null && uri.path.isNullOrEmpty())
+    val query = Uri.parse(link)
+    val hostId = query.getQueryParameters("id").single()
+    require(hostId.matches(Regex("[0-9a-fA-F]{32}")))
+    LanTarget("$host:${uri.port}", hostId, query.getQueryParameter("name"))
+}.getOrNull()
 
 @Composable
 private fun ConnectionScreen(state: ConnectionState, model: ConnectionModel) {
-    var target by remember { mutableStateOf<LanTarget?>(null) }
+    var pairingUri by remember { mutableStateOf("") }
+    var linkedName by remember { mutableStateOf<String?>(null) }
     val idle = state.work == ConnectionWork.IDLE && !state.ready
     val connections: @Composable () -> Unit = {
         Panel("USB 直连") {
@@ -105,7 +139,7 @@ private fun ConnectionScreen(state: ConnectionState, model: ConnectionModel) {
             if (state.discovered && state.hosts.isEmpty()) Text("未发现主机，可输入 IP 地址连接。")
             state.hosts.forEach { host ->
                 OutlinedButton(
-                    onClick = { target = LanTarget(host.address, host.hostIdHex) },
+                    onClick = { model.connectLan(host.address, host.hostIdHex) },
                     enabled = idle,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -113,17 +147,41 @@ private fun ConnectionScreen(state: ConnectionState, model: ConnectionModel) {
                 }
             }
             OutlinedTextField(
+                value = pairingUri,
+                onValueChange = {
+                    pairingUri = it
+                    linkedName = null
+                    parsePairingLink(it)?.let { link ->
+                        model.pairingLink(link.address, link.hostId)
+                        linkedName = link.name
+                    }
+                },
+                enabled = idle,
+                label = { Text("粘贴配对链接 / URI") },
+                isError = pairingUri.isNotBlank() && parsePairingLink(pairingUri) == null,
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            OutlinedTextField(
                 value = state.address,
-                onValueChange = model::address,
+                onValueChange = {
+                    pairingUri = ""
+                    linkedName = null
+                    model.address(it)
+                },
                 enabled = idle,
                 label = { Text("主机 IP 或 IP:端口") },
                 placeholder = { Text("192.168.1.20:47890") },
+                supportingText = linkedName?.takeIf { state.linkedHostId != null }?.let { name ->
+                    { Text(name) }
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
             Button(
-                onClick = { target = LanTarget(state.address.trim(), null) },
-                enabled = idle && state.address.isNotBlank(),
+                onClick = { model.connectLan(state.address.trim(), state.linkedHostId) },
+                enabled = idle && state.address.isNotBlank() &&
+                    (pairingUri.isBlank() || parsePairingLink(pairingUri) != null),
             ) {
                 Text(if (state.work == ConnectionWork.LAN) "正在连接…" else "连接")
             }
@@ -161,31 +219,28 @@ private fun ConnectionScreen(state: ConnectionState, model: ConnectionModel) {
         }
     }
 
-    target?.let { selected ->
-        var pin by remember(selected) { mutableStateOf("") }
+    state.pairingHost?.let { host ->
+        var pin by remember(host) { mutableStateOf("") }
         AlertDialog(
-            onDismissRequest = { target = null },
-            title = { Text("连接 ${selected.address}") },
+            onDismissRequest = { model.answerPin(null) },
+            title = { Text("与 $host 配对") },
             text = {
                 OutlinedTextField(
                     pin,
                     { pin = it.filter { digit -> digit in '0'..'9' }.take(6) },
-                    label = { Text("配对 PIN，可留空") },
-                    supportingText = { Text("首次连接时，可输入宿主机显示的 6 位 PIN。") },
+                    label = { Text("配对 PIN") },
+                    supportingText = { Text("输入宿主机显示的 6 位 PIN。") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                     singleLine = true,
                 )
             },
             confirmButton = {
                 TextButton(
-                    onClick = {
-                        target = null
-                        model.connectLan(selected.address, selected.hostId, pin.ifEmpty { null })
-                    },
-                    enabled = pin.isEmpty() || pin.length == 6,
-                ) { Text("连接") }
+                    onClick = { model.answerPin(pin) },
+                    enabled = pin.length == 6,
+                ) { Text("配对") }
             },
-            dismissButton = { TextButton(onClick = { target = null }) { Text("取消") } },
+            dismissButton = { TextButton(onClick = { model.answerPin(null) }) { Text("取消") } },
         )
     }
 }

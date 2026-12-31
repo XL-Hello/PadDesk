@@ -11,8 +11,9 @@ import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.TextureView
+import android.graphics.SurfaceTexture
+import java.util.concurrent.Executors
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -299,10 +300,11 @@ private class StreamView(
     private val display: FfiDisplayAck,
     private val input: InputMapper,
     private val onError: (Exception) -> Unit,
-) : ViewGroup(context), SurfaceHolder.Callback {
+) : ViewGroup(context), TextureView.SurfaceTextureListener {
     private val videoWidth = display.width.toInt()
     private val videoHeight = display.height.toInt()
-    private val surfaceView = SurfaceView(context)
+    private val surfaceView = TextureView(context)
+    private val videoWorker = Executors.newSingleThreadExecutor { Thread(it, "paddesk-video-feed") }
     private val cursor = CursorOverlayView(context, session, videoWidth, videoHeight)
     private var decoder: VideoDecoder? = null
     private var viewport = VideoViewport.EMPTY
@@ -312,8 +314,7 @@ private class StreamView(
         setBackgroundColor(Color.BLACK)
         addView(surfaceView)
         addView(cursor)
-        surfaceView.holder.setFixedSize(videoWidth, videoHeight)
-        surfaceView.holder.addCallback(this)
+        surfaceView.surfaceTextureListener = this
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -335,21 +336,29 @@ private class StreamView(
 
     override fun onTouchEvent(event: MotionEvent): Boolean = !closed && input.touch(event, viewport)
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
+    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
         if (closed) return
+        texture.setDefaultBufferSize(videoWidth, videoHeight)
+        val surface = Surface(texture)
         runCatching {
-            holder.surface.setFrameRate(display.refreshHz.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
+            surface.setFrameRate(display.refreshHz.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
         }.onFailure { Log.w("PadDesk", "Surface frame-rate vote failed", it) }
-        decoder = VideoDecoder(session, display, holder.surface, onError)
+        decoder = VideoDecoder(session, display, surface, videoWorker, onError)
         resumeCursor()
     }
 
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
 
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
+    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
+
+    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
         pauseCursor()
-        decoder?.stop()
+        val previous = decoder ?: return true
         decoder = null
+        previous.stop()
+        // Retain the texture until the codec and its Surface are released off the UI thread.
+        previous.afterSurfaceReleased { texture.release() }
+        return false
     }
 
     fun resumeCursor() {
@@ -361,8 +370,9 @@ private class StreamView(
     fun shutdown() {
         if (closed) return
         closed = true
-        surfaceView.holder.removeCallback(this)
-        surfaceDestroyed(surfaceView.holder)
+        pauseCursor()
+        decoder?.stop()
+        videoWorker.shutdown()
     }
 
     private fun exact(size: Int) = View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY)

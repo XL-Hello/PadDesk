@@ -77,6 +77,10 @@ impl Marker {
             )),
         }
     }
+
+    pub(super) fn belongs_to_current_process(&self) -> Result<bool, DisplayError> {
+        Ok(self.pid == std::process::id() && self.created == Self::current(None)?.created)
+    }
 }
 
 fn process_creation(handle: HANDLE) -> Result<u64, DisplayError> {

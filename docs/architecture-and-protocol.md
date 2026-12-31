@@ -15,7 +15,7 @@
 
 为在 **Intel 集显宿主机 + 小米 Pad 6 Pro** 上稳定达成 `USB ≤ 18–25ms`、`LAN ≤ 22–35ms`、动态 CPU ≤ 5%–8% 的目标，系统架构强制遵守以下 5 条硬性约束：
 
-1. **全链路 GPU 零拷贝（Zero-Copy GPU Pipeline）**：视频帧自 DXGI 捕获至 WMF Intel QSV 编码输出压缩码流前，严禁调用 `Map/Unmap` 回拷至 CPU 系统内存；客户端同理，压缩码流经硬件解码后直接绑定硬件表面（Android `SurfaceView` / Windows `D3D11/wgpu`）上屏。
+1. **全链路 GPU 零拷贝（Zero-Copy GPU Pipeline）**：视频帧自 DXGI 捕获至 WMF Intel QSV 编码输出压缩码流前，严禁调用 `Map/Unmap` 回拷至 CPU 系统内存；客户端同理，压缩码流经硬件解码后绑定 GPU 表面（Android `TextureView` 的 `Surface` / Windows `D3D11/wgpu`）上屏。
 2. **数据面与控制面物理隔离**：视频大帧与触控/键鼠/光标控制事件永不共享队列与发送窗口；在 LAN 上通过 QUIC Datagram 与高优 Stream 分离，在 USB 上通过优先级抢占与发送水线隔离。
 3. **实时线程与异步 I/O 解耦**：采集编码、输入注入均运行在独立高优先级 OS 线程，绝不混入 Tokio 通用异步工作线程池或 UI 事件循环，杜绝调度抖动。
 4. **丢旧保新、零积压缓冲（Zero-Queue Policy）**：实时扩展屏的本质是“展示最新状态”，而非“完整播放历史录像”。传输发送侧、重组侧与解码侧队列深度严格限制在 `1–2` 帧，积压即丢旧保新。
@@ -44,7 +44,7 @@ flowchart TD
     C_CORE["paddesk-client-core\n(发现 / 配对 / 解包重组 / FEC\n本地光标状态机 / HUD 统计)"]
     C_FFI["paddesk-client-ffi\n(UniFFI 导出 Kotlin 绑定)"]
     C_WIN["paddesk-client-desktop\n(Windows 原生客户端 + 基准压测工具)"]
-    APP_AND["apps/android\n(Kotlin + SurfaceView + MediaCodec)"]
+    APP_AND["apps/android\n(Kotlin + TextureView + MediaCodec)"]
 
     TRANS --> PROTO
     DISP --> PROTO
@@ -70,7 +70,7 @@ flowchart TD
 > **选型说明（前端技术栈已锁定）**：
 > - **Windows 宿主机控制台（`paddesk-host-ui`）**：采用 **Tauri v2**（Rust 后台常驻系统托盘，关闭主窗口时释放 WebView2 上下文以保持后台常驻内存 < 20 MB，打开窗口时提供现代桌面级设置、二维码配对与诊断界面）。
 > - **Windows 客户端（`paddesk-client-desktop`）**：采用纯 Rust **`winit` + `wgpu`（/D3D11）+ `egui` 浮层**，确保硬解纹理零拷贝上屏与极限低延迟。
-> - **Android 客户端（`apps/android`）**：采用 **Kotlin + Jetpack Compose（设置/发现/悬浮栏）+ 原生 `SurfaceView`（硬解直出画布）**，经 `UniFFI` 调用 Rust 核心库。
+> - **Android 客户端（`apps/android`）**：采用 **Kotlin + Jetpack Compose（设置/发现/悬浮栏）+ 原生 `TextureView`（硬解输出及异步表面释放）**，经 `UniFFI` 调用 Rust 核心库。
 
 ---
 
@@ -266,7 +266,7 @@ flowchart LR
 
     subgraph KotlinShell["Android Kotlin 薄壳 (小米 Pad 6 Pro)"]
         MC["MediaCodec 异步硬解\n(video/hevc | video/avc\nKEY_LOW_LATENCY=1)"]
-        SV["SurfaceView\n(Direct Hardware Composition\nSurface.setFrameRate 60/120)"]
+        SV["TextureView\n(GPU Composition\nSurface.setFrameRate 60/120)"]
         CUR_OV["本地光标 Overlay Layer\n(硬件位图平移, 零帧等待)"]
         TOUCH_IN["MotionEvent 采集\n(多点触控 / 触控板模式 / 悬浮工具栏)"]
         FG["ForegroundService 保活\n(对抗 HyperOS 后台限制)"]
@@ -429,7 +429,9 @@ USB 3.2 Gen 1 / USB 2.0 Bulk 管道本身具备硬件级 CRC 校验与底层自�
   - 客户端每个 `fec_group` 收齐任意 `data_cnt` 个分片后立即还原完整分组，校验 `group_annex_b_len ≤ data_cnt * shard_len - 4` 后按精确长度截断尾部补齐字节（接收端忽略截断区填充字节值）；整帧所有分组 `0..=last_group` 就绪立即交付硬解；若某非关键帧丢失无法恢复，客户端置 `awaiting_idr = true` 并立刻发 `ForceIdrReq (PLI)`（100ms 内去重防风暴），丢弃后续依赖帧直至收到新 IDR，彻底杜绝长时间绿色花屏。
   - 单个损坏或格式异常的不可靠媒体 Datagram 仅丢弃该分组/帧并计数（触发节流 PLI 自愈），**绝不中断整个 QUIC 会话或输入/控制通道**。
 
-> **USB 通道优化**：USB 走可靠 Bulk 隧道，视频帧直接用 `chan = 3` 整帧发送（只需携带 10 字节精简视频头 `frame_id(4B) + capture_ts_us(4B) + vflags(1B) + reserved(1B)` + 完整 Annex-B 负载），零分片拷贝与零 FEC 开销！
+USB 视频走可靠 Bulk 隧道。每片携带 `chan = 3`、10 字节视频头和最多 16 KiB 的 Annex-B 数据。视频头为 `frame_id(4B) + capture_ts_us(4B) + vflags(1B) + reserved(1B)`。Mux flags 的 `0x01` 表示还有后续分片，`0x02` 表示本片继续前面的分片，两位均为零时表示单片帧。客户端按序重组，单帧 Annex-B 数据上限为 16 MiB 减去视频头长度。
+
+USB 两端在各自 Hello 的控制消息头中置 `0x80` 来声明分片信用支持。客户端收到并处理一片后，回发一个空的 Control mux 帧，其 mux flags 为 `0x80`。宿主机在确认前只允许一片视频在途，期间继续发送实时和控制消息。每次提交下一片前重新检查这些队列。5 秒内未收到确认时关闭 USB 会话。需要更新旧版 USB 客户端才能连接新版宿主机。
 
 ---
 
@@ -454,7 +456,7 @@ sequenceDiagram
     H-->>C: DisplayConfigAck (ok=true, 2880x1800@60Hz, HEVC, BT.709)
     PIPE->>H: 首帧 IDR (含 VPS/SPS/PPS)
     H->>C: Video Frame #1 (IDR) + CursorShape + CursorMove
-    C->>C: MediaCodec 硬解直出 SurfaceView + 叠加本地光标
+    C->>C: 提交 CSD，MediaCodec 硬解到 TextureView 并叠加本地光标
 ```
 
 ### 7.2 实时跟手交互、丢包自愈与 8 秒断连回收
@@ -533,4 +535,4 @@ sequenceDiagram
 3. **微基准 2（开源 VDD 抽象层闭环）**：跑通 `VddBackend` 启用虚拟屏、`SetDisplayConfig` 设 `2880×1800` / `1920×1200` 扩展屏、以及断连/崩溃后自动回收窗口。
 4. **端到端环回推流 PoC（Host ⇄ Windows Desktop Client）**：通过 `quinn` QUIC Datagram + 光标分离 + 原生多点触控/键鼠注入跑通完整串流闭环，输出 Phase 0 延迟与画质对比报告。
 
-> 宿主机 UI（**Tauri v2**）、Windows 客户端（**纯 Rust `winit` + `wgpu` + `egui` 浮层**）与 Android 客户端（**Kotlin + Jetpack Compose + `SurfaceView`**）均已锁定，准备就绪后即可进入 Phase 0 工程搭建与编码任务编排。
+> 宿主机 UI 采用 **Tauri v2**，Windows 客户端采用 **Rust `winit` + `wgpu` + `egui` 浮层**，Android 客户端采用 **Kotlin + Jetpack Compose + `TextureView`**。

@@ -67,6 +67,24 @@ class InputMappingTest {
     }
 
     @Test
+    fun palmCancelRemovesOnlyThatPointerAndPreventsTap() {
+        val viewport = VideoViewport(0, 0, 1920, 1200)
+        val touch = DirectTouch(1920, 1200)
+        val tap = TapEligibility()
+        val finger = TouchSample(4, 600f, 700f, 12f, 9f)
+        val palm = TouchSample(8, 900f, 900f, 50f, 40f)
+        touch.frame(viewport, listOf(finger), 4, DirectTouch.DOWN)
+        touch.frame(viewport, listOf(finger, palm), 8, DirectTouch.DOWN)
+        val canceled = touch.frame(viewport, listOf(finger, palm), 8, tap.releaseAction(true))
+        assertEquals(listOf(DirectTouch.UPDATE, DirectTouch.CANCEL), canceled.map { it.action.toInt() })
+        val lifted = touch.frame(viewport, listOf(finger), 4, tap.releaseAction(false)).single()
+        assertEquals(DirectTouch.UP, lifted.action.toInt())
+        assertFalse(tap.allowsTap(moved = false, durationMs = 100))
+        tap.reset()
+        assertTrue(tap.allowsTap(moved = false, durationMs = 100))
+    }
+
+    @Test
     fun mapsAtSet1LettersDigitsModifiersNavigationAndNumpad() {
         assertEquals(ScanCode(0x1E), AtSet1.fromAndroid(KeyEvent.KEYCODE_A))
         assertEquals(ScanCode(0x0B), AtSet1.fromAndroid(KeyEvent.KEYCODE_0))

@@ -8,9 +8,11 @@ import androidx.lifecycle.AndroidViewModel
 import com.paddesk.client.ffi.FfiDiscoveredHost
 import com.paddesk.client.ffi.FfiDisplayReq
 import com.paddesk.client.ffi.FfiException
+import com.paddesk.client.ffi.PairingPinProvider
 import com.paddesk.client.ffi.PadDeskClient
 import com.paddesk.client.ffi.PadDeskSession
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -20,7 +22,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 internal enum class Resolution(val width: Int, val height: Int, val label: String) {
     NATIVE(2880, 1800, "2880×1800 · 原生 2.8K"),
@@ -50,10 +54,12 @@ internal data class ConnectionState(
     val work: ConnectionWork = ConnectionWork.IDLE,
     val preset: DisplayPreset = DisplayPreset(),
     val address: String = "",
+    val linkedHostId: String? = null,
     val hosts: List<FfiDiscoveredHost> = emptyList(),
     val discovered: Boolean = false,
     val error: String? = null,
     val ready: Boolean = false,
+    val pairingHost: String? = null,
 )
 
 internal class ConnectionModel(app: Application) : AndroidViewModel(app) {
@@ -77,6 +83,7 @@ internal class ConnectionModel(app: Application) : AndroidViewModel(app) {
     )
     val state = mutable.asStateFlow()
     private var pending: PadDeskSession? = null
+    private var pinAnswer: CompletableDeferred<String?>? = null
     private var disposed = false
     private var canceling = false
 
@@ -91,7 +98,19 @@ internal class ConnectionModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun address(value: String) {
-        mutable.update { it.copy(address = value) }
+        mutable.update { it.copy(address = value, linkedHostId = null) }
+    }
+
+    fun pairingLink(address: String, hostId: String) {
+        mutable.update { it.copy(address = address, linkedHostId = hostId, error = null) }
+    }
+
+    fun invalidPairingLink() {
+        mutable.update { it.copy(error = "配对链接无效，请从 PadDesk Host 重新获取。") }
+    }
+
+    fun answerPin(pin: String?) {
+        pinAnswer?.complete(pin)
     }
 
     fun discover() = runOperation(ConnectionWork.DISCOVERY) { client ->
@@ -111,12 +130,26 @@ internal class ConnectionModel(app: Application) : AndroidViewModel(app) {
         client.listenUsbAbstract("paddesk_usb", state.value.preset.request())
     }
 
-    fun connectLan(address: String, hostId: String?, pin: String?) {
+    fun connectLan(address: String, hostId: String?, pin: String? = null) {
         val expectedHostId = hostId ?: prefs.getString("host_id", null).takeIf {
             address == prefs.getString("address", null)
         }
         runOperation(ConnectionWork.LAN) { client ->
-            val session = client.connectLan(address, expectedHostId, pin, state.value.preset.request())
+            val provider = object : PairingPinProvider {
+                override fun requestPin(hostName: String): String? = runBlocking(Dispatchers.Main) {
+                    if (disposed) return@runBlocking null
+                    val answer = CompletableDeferred<String?>()
+                    pinAnswer = answer
+                    mutable.update { it.copy(pairingHost = hostName) }
+                    try {
+                        withTimeoutOrNull(45_000) { answer.await() }
+                    } finally {
+                        pinAnswer = null
+                        mutable.update { it.copy(pairingHost = null) }
+                    }
+                }
+            }
+            val session = client.connectLan(address, expectedHostId, pin, provider, state.value.preset.request())
             prefs.edit().putString("address", address).putString("host_id", expectedHostId).apply()
             mutable.update { it.copy(address = address) }
             session
@@ -157,6 +190,13 @@ internal class ConnectionModel(app: Application) : AndroidViewModel(app) {
                         withContext(Dispatchers.IO) { session.closeDisplay(true) }
                     } else {
                         pending = session
+                        scope.launch {
+                            delay(5_000)
+                            if (pending === session) {
+                                takeSession()
+                                withContext(Dispatchers.IO) { session.closeDisplay(true) }
+                            }
+                        }
                     }
                 }
             } catch (error: Exception) {
@@ -177,6 +217,7 @@ internal class ConnectionModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         disposed = true
+        answerPin(null)
         cancelUsb()
         if (state.value.work == ConnectionWork.IDLE) closeClient()
         super.onCleared()

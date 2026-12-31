@@ -20,6 +20,7 @@ internal class InputMapper(
     private val hardwareKeys = mutableMapOf<Pair<Int, Int>, ScanCode>()
     private val shortcutKeys = mutableSetOf<ScanCode>()
     private val tapOrigins = mutableMapOf<Int, Pair<Float, Float>>()
+    private val tapEligibility = TapEligibility()
     private var sequence = 0
     private var maxPointers = 0
     private var moved = false
@@ -45,6 +46,7 @@ internal class InputMapper(
         if (action == MotionEvent.ACTION_DOWN) {
             maxPointers = 0
             moved = false
+            tapEligibility.reset()
             tapOrigins.clear()
             motionX = 0f
             motionY = 0f
@@ -69,7 +71,15 @@ internal class InputMapper(
                 moved = true
             }
         }
-        val tap = action == MotionEvent.ACTION_UP && !moved && event.eventTime - event.downTime <= 300
+        val touchAction = when (action) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> DirectTouch.DOWN
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP ->
+                tapEligibility.releaseAction(event.flags and MotionEvent.FLAG_CANCELED != 0)
+            MotionEvent.ACTION_CANCEL -> DirectTouch.CANCEL
+            else -> DirectTouch.UPDATE
+        }
+        val tap = action == MotionEvent.ACTION_UP &&
+            tapEligibility.allowsTap(moved, event.eventTime - event.downTime)
         val timestamp = (event.eventTime * 1000).toUInt()
         if (touchpad) {
             touchpadMotion(event, samples, viewport, timestamp)
@@ -78,14 +88,9 @@ internal class InputMapper(
                 mouse(timestamp)
             }
         } else {
-            val touchAction = when (action) {
-                MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> DirectTouch.DOWN
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> DirectTouch.UP
-                MotionEvent.ACTION_CANCEL -> DirectTouch.CANCEL
-                else -> DirectTouch.UPDATE
-            }
+            val changedId = if (action == MotionEvent.ACTION_CANCEL) null else samples.getOrNull(event.actionIndex)?.id
             sendContacts(
-                direct.frame(viewport, samples, samples.getOrNull(event.actionIndex)?.id, touchAction),
+                direct.frame(viewport, samples, changedId, touchAction),
                 timestamp,
             )
         }

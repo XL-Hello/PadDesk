@@ -615,6 +615,28 @@ internal open class UniffiForeignFutureResultVoid(
 internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
     fun callback(`callbackData`: Long,`result`: UniffiForeignFutureResultVoid.UniffiByValue,)
 }
+internal interface UniffiCallbackInterfacePairingPinProviderMethod0 : com.sun.jna.Callback {
+    fun callback(`uniffiHandle`: Long,`hostName`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,)
+}
+@Structure.FieldOrder("uniffiFree", "uniffiClone", "requestPin")
+internal open class UniffiVTableCallbackInterfacePairingPinProvider(
+    @JvmField internal var `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+    @JvmField internal var `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+    @JvmField internal var `requestPin`: UniffiCallbackInterfacePairingPinProviderMethod0? = null,
+) : Structure() {
+    class UniffiByValue(
+        `uniffiFree`: UniffiCallbackInterfaceFree? = null,
+        `uniffiClone`: UniffiCallbackInterfaceClone? = null,
+        `requestPin`: UniffiCallbackInterfacePairingPinProviderMethod0? = null,
+    ): UniffiVTableCallbackInterfacePairingPinProvider(`uniffiFree`,`uniffiClone`,`requestPin`,), Structure.ByValue
+
+   internal fun uniffiSetValue(other: UniffiVTableCallbackInterfacePairingPinProvider) {
+        `uniffiFree` = other.`uniffiFree`
+        `uniffiClone` = other.`uniffiClone`
+        `requestPin` = other.`requestPin`
+    }
+
+}
 
 // A JNA Library to expose the extern-C FFI definitions.
 // This is an implementation detail which will be called internally by the public API.
@@ -668,6 +690,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_pad_desk_client_checksum_constructor_paddeskclient_new(
     ): Int
+    external fun uniffi_pad_desk_client_checksum_method_pairingpinprovider_request_pin(
+    ): Int
     external fun ffi_pad_desk_client_uniffi_contract_version(
     ): Int
 
@@ -684,6 +708,7 @@ internal object UniffiLib {
 
     init {
         Native.register(UniffiLib::class.java, findLibraryName(componentName = "pad_desk_client"))
+        uniffiCallbackInterfacePairingPinProvider.register(this)
 
     }
     external fun uniffi_pad_desk_client_fn_clone_paddeskclient(`handle`: Long,uniffi_out_err: UniffiRustCallStatus,
@@ -694,7 +719,7 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_pad_desk_client_fn_method_paddeskclient_cancel_usb_listen(`ptr`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
-    external fun uniffi_pad_desk_client_fn_method_paddeskclient_connect_lan(`ptr`: Long,`address`: RustBuffer.ByValue,`expectedHostIdHex`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    external fun uniffi_pad_desk_client_fn_method_paddeskclient_connect_lan(`ptr`: Long,`address`: RustBuffer.ByValue,`expectedHostIdHex`: RustBuffer.ByValue,`pin`: RustBuffer.ByValue,`pinProvider`: RustBuffer.ByValue,`req`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
     ): Long
     external fun uniffi_pad_desk_client_fn_method_paddeskclient_discover_hosts(`ptr`: Long,`timeoutMs`: Int,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
@@ -723,6 +748,8 @@ internal object UniffiLib {
     external fun uniffi_pad_desk_client_fn_method_paddesksession_send_mouse_event(`ptr`: Long,`seq`: Short,`relative`: Byte,`buttons`: Byte,`x`: Short,`y`: Short,`wheelV`: Short,`wheelH`: Short,`clientTsUs`: Int,uniffi_out_err: UniffiRustCallStatus,
     ): Unit
     external fun uniffi_pad_desk_client_fn_method_paddesksession_send_touch_frame(`ptr`: Long,`seq`: Short,`clientTsUs`: Int,`points`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus,
+    ): Unit
+    external fun uniffi_pad_desk_client_fn_init_callback_vtable_pairingpinprovider(`vtable`: UniffiVTableCallbackInterfacePairingPinProvider,
     ): Unit
     external fun ffi_pad_desk_client_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus,
     ): RustBuffer.ByValue
@@ -846,7 +873,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_cancel_usb_listen() != 14468) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_connect_lan() != 44020) {
+    if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_connect_lan() != 35862) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pad_desk_client_checksum_method_paddeskclient_discover_hosts() != 10516) {
@@ -886,6 +913,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_pad_desk_client_checksum_constructor_paddeskclient_new() != 557) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_pad_desk_client_checksum_method_pairingpinprovider_request_pin() != 232) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -979,7 +1009,38 @@ object UniffiWithHandle
  *
  * @suppress
  * */
-object NoHandle
+object NoHandle// Magic number for the Rust proxy to call using the same mechanism as every other method,
+// to free the callback once it's dropped by Rust.
+internal const val IDX_CALLBACK_FREE = 0
+// Callback return codes
+internal const val UNIFFI_CALLBACK_SUCCESS = 0
+internal const val UNIFFI_CALLBACK_ERROR = 1
+internal const val UNIFFI_CALLBACK_UNEXPECTED_ERROR = 2
+
+/**
+ * @suppress
+ */
+public abstract class FfiConverterCallbackInterface<CallbackInterface: Any>: FfiConverter<CallbackInterface, Long> {
+    internal val handleMap = UniffiHandleMap<CallbackInterface>()
+
+    internal fun drop(handle: Long) {
+        handleMap.remove(handle)
+    }
+
+    override fun lift(value: Long): CallbackInterface {
+        return handleMap.get(value)
+    }
+
+    override fun read(buf: ByteBuffer) = lift(buf.getLong())
+
+    override fun lower(value: CallbackInterface) = handleMap.insert(value)
+
+    override fun allocationSize(value: CallbackInterface) = 8UL
+
+    override fun write(value: CallbackInterface, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
 /**
  * The cleaner interface for Object finalization code to run.
  * This is the entry point to any implementation that we're using.
@@ -1376,7 +1437,7 @@ public interface PadDeskClientInterface {
     /**
      * Accepts a numeric IP or IP:port. An omitted port uses the PadDesk default.
      */
-    fun `connectLan`(`address`: kotlin.String, `expectedHostIdHex`: kotlin.String?, `pin`: kotlin.String?, `req`: FfiDisplayReq): PadDeskSession
+    fun `connectLan`(`address`: kotlin.String, `expectedHostIdHex`: kotlin.String?, `pin`: kotlin.String?, `pinProvider`: PairingPinProvider?, `req`: FfiDisplayReq): PadDeskSession
 
     /**
      * Collects distinct hosts during the specified discovery window.
@@ -1517,13 +1578,13 @@ open class PadDeskClient: Disposable, AutoCloseable, PadDeskClientInterface
     /**
      * Accepts a numeric IP or IP:port. An omitted port uses the PadDesk default.
      */
-    @Throws(FfiException::class)override fun `connectLan`(`address`: kotlin.String, `expectedHostIdHex`: kotlin.String?, `pin`: kotlin.String?, `req`: FfiDisplayReq): PadDeskSession {
+    @Throws(FfiException::class)override fun `connectLan`(`address`: kotlin.String, `expectedHostIdHex`: kotlin.String?, `pin`: kotlin.String?, `pinProvider`: PairingPinProvider?, `req`: FfiDisplayReq): PadDeskSession {
             return FfiConverterTypePadDeskSession.lift(
     callWithHandle {
     uniffiRustCallWithError(FfiException) { _status ->
     UniffiLib.uniffi_pad_desk_client_fn_method_paddeskclient_connect_lan(
         it,
-        FfiConverterString.lower(`address`),FfiConverterOptionalString.lower(`expectedHostIdHex`),FfiConverterOptionalString.lower(`pin`),FfiConverterTypeFfiDisplayReq.lower(`req`),_status)
+        FfiConverterString.lower(`address`),FfiConverterOptionalString.lower(`expectedHostIdHex`),FfiConverterOptionalString.lower(`pin`),FfiConverterOptionalTypePairingPinProvider.lower(`pinProvider`),FfiConverterTypeFfiDisplayReq.lower(`req`),_status)
 }
     }
     )
@@ -2588,6 +2649,66 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
 
 
 
+
+public interface PairingPinProvider {
+
+    fun `requestPin`(`hostName`: kotlin.String): kotlin.String?
+
+    companion object
+}
+
+
+
+// Put the implementation in an object so we don't pollute the top-level namespace
+internal object uniffiCallbackInterfacePairingPinProvider {
+    internal object `requestPin`: UniffiCallbackInterfacePairingPinProviderMethod0 {
+        override fun callback(`uniffiHandle`: Long,`hostName`: RustBuffer.ByValue,`uniffiOutReturn`: RustBuffer,uniffiCallStatus: UniffiRustCallStatus,) {
+            val uniffiObj = FfiConverterTypePairingPinProvider.handleMap.get(uniffiHandle)
+            val makeCall = { ->
+                uniffiObj.`requestPin`(
+                    FfiConverterString.lift(`hostName`),
+                )
+            }
+            val writeReturn = { value: kotlin.String? -> uniffiOutReturn.setValue(FfiConverterOptionalString.lower(value)) }
+            uniffiTraitInterfaceCall(uniffiCallStatus, makeCall, writeReturn)
+        }
+    }
+
+    internal object uniffiFree: UniffiCallbackInterfaceFree {
+        override fun callback(handle: Long) {
+            FfiConverterTypePairingPinProvider.handleMap.remove(handle)
+        }
+    }
+
+    internal object uniffiClone: UniffiCallbackInterfaceClone {
+        override fun callback(handle: Long): Long {
+            return FfiConverterTypePairingPinProvider.handleMap.clone(handle)
+        }
+    }
+
+    internal var vtable = UniffiVTableCallbackInterfacePairingPinProvider.UniffiByValue(
+        uniffiFree,
+        uniffiClone,
+        `requestPin`,
+    )
+
+    // Registers the foreign callback with the Rust side.
+    // This method is generated for each callback interface.
+    internal fun register(lib: UniffiLib) {
+        lib.uniffi_pad_desk_client_fn_init_callback_vtable_pairingpinprovider(vtable)
+    }
+}
+
+/**
+ * The ffiConverter which transforms the Callbacks in to handles to pass to Rust.
+ *
+ * @suppress
+ */
+public object FfiConverterTypePairingPinProvider: FfiConverterCallbackInterface<PairingPinProvider>()
+
+
+
+
 /**
  * @suppress
  */
@@ -2677,6 +2798,38 @@ public object FfiConverterOptionalTypeFfiVideoFrame: FfiConverterRustBuffer<FfiV
         } else {
             buf.put(1)
             FfiConverterTypeFfiVideoFrame.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypePairingPinProvider: FfiConverterRustBuffer<PairingPinProvider?> {
+    override fun read(buf: ByteBuffer): PairingPinProvider? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypePairingPinProvider.read(buf)
+    }
+
+    override fun allocationSize(value: PairingPinProvider?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypePairingPinProvider.allocationSize(value)
+        }
+    }
+
+    override fun write(value: PairingPinProvider?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypePairingPinProvider.write(value, buf)
         }
     }
 }

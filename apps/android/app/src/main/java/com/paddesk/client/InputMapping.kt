@@ -40,7 +40,7 @@ internal class DirectTouch(private val videoWidth: Int, private val videoHeight:
         changedId: Int?,
         action: Int,
     ): List<FfiTouchPoint> {
-        if (action == CANCEL) return cancel()
+        if (action == CANCEL && changedId == null) return cancel()
         val entering = samples.firstOrNull { it.id == changedId }
         if (action == DOWN && entering != null && active.size < 10 &&
             entering.id !in active && viewport.contains(entering.x, entering.y)
@@ -51,7 +51,7 @@ internal class DirectTouch(private val videoWidth: Int, private val videoHeight:
         for (sample in samples) {
             val previous = active[sample.id] ?: continue
             val nextAction = when {
-                sample.id == changedId && action == UP -> UP
+                sample.id == changedId && (action == UP || action == CANCEL) -> action
                 sample.id == changedId && action == DOWN && previous.action == DOWN.toUByte() -> DOWN
                 else -> UPDATE
             }
@@ -59,7 +59,7 @@ internal class DirectTouch(private val videoWidth: Int, private val videoHeight:
         }
 
         val result = active.values.toList()
-        if (action == UP) active.remove(changedId)
+        if (action == UP || action == CANCEL) active.remove(changedId)
         active.replaceAll { _, contact -> contact.copy(action = UPDATE.toUByte()) }
         return result
     }
@@ -85,6 +85,19 @@ internal class DirectTouch(private val videoWidth: Int, private val videoHeight:
         const val UP = 2
         const val CANCEL = 3
     }
+}
+
+internal class TapEligibility {
+    private var canceled = false
+
+    fun reset() { canceled = false }
+
+    fun releaseAction(pointerCanceled: Boolean): Int {
+        canceled = canceled || pointerCanceled
+        return if (pointerCanceled) DirectTouch.CANCEL else DirectTouch.UP
+    }
+
+    fun allowsTap(moved: Boolean, durationMs: Long) = !canceled && !moved && durationMs <= 300
 }
 
 internal data class ScanCode(val code: Int, val extended: Boolean = false)

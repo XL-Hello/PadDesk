@@ -135,6 +135,7 @@ pub struct HostSnapshot {
     pub trusted_devices: Vec<DeviceId>,
     pub display_preset: DisplayPreset,
     pub error: Option<String>,
+    pub reclaim_error: Option<String>,
 }
 
 /// Latest-value host event stream. Read the initial value with borrow and
@@ -242,10 +243,13 @@ impl HostController {
                 .await
                 .context("host stopped without a final snapshot")?;
         }
-        if let Some(error) = &events.borrow().error {
-            anyhow::bail!("{error}");
+        let snapshot = events.borrow();
+        match (&snapshot.error, &snapshot.reclaim_error) {
+            (Some(error), Some(reclaim)) => anyhow::bail!("{error}; display reclaim: {reclaim}"),
+            (Some(error), None) => anyhow::bail!("{error}"),
+            (None, Some(reclaim)) => anyhow::bail!("display reclaim: {reclaim}"),
+            (None, None) => Ok(()),
         }
-        Ok(())
     }
 
     async fn command(&self, policy: Option<ReclaimPolicy>) -> Result<()> {

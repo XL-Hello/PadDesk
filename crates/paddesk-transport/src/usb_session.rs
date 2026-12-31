@@ -1,4 +1,10 @@
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex, OnceLock,
+    },
+    time::Duration,
+};
 
 use bytes::{Bytes, BytesMut};
 use paddesk_protocol::{
@@ -26,6 +32,10 @@ const MAX_VIDEO: usize = 16 * 1024 * 1024 - paddesk_protocol::USB_VIDEO_HEADER_L
 // the video header and can be interleaved with complete realtime messages.
 const MORE: u8 = 1;
 const CONTINUATION: u8 = 2;
+// The hello flag advertises support for one receiver-confirmed video fragment
+// at a time. An empty Control mux frame with this flag returns that credit.
+const VIDEO_CREDIT: u8 = 0x80;
+const VIDEO_CREDIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 type Result<T> = std::result::Result<T, TransportError>;
 
@@ -61,6 +71,8 @@ impl UsbSession {
         let (cursor, cursors) = mpsc::channel(8);
         let (control, controls) = mpsc::channel(16);
         let (tx, output) = Lanes::new();
+        let (credit, credits) = mpsc::channel(1);
+        let (ack, acks) = mpsc::channel(1);
 
         let send_media = Arc::new(Media::<VideoWork>::default());
         let recv_media = Arc::new(Media::default());
@@ -89,12 +101,15 @@ impl UsbSession {
                 media: recv_media,
                 peer: peer_id,
                 role,
+                credit,
+                ack,
+                peer_credit: AtomicBool::new(false),
             };
             let result = tokio::select! {
                 biased;
                 _ = closing.changed() => Ok(()),
                 result = readers.read(read) => result,
-                result = write_tunnel(write, output, &send_media) => result,
+                result = write_tunnel(write, output, &send_media, credits, acks) => result,
             };
             if let Err(error) = result {
                 tracing::debug!(%error, "USB mux stopped");
@@ -192,6 +207,10 @@ pub struct UsbSender {
 
 impl UsbSender {
     pub async fn send_control(&self, message: &ControlMessage<'_>, flags: u8) -> Result<()> {
+        let flags = match message {
+            ControlMessage::ClientHello(_) | ControlMessage::ServerHello(_) => flags | VIDEO_CREDIT,
+            _ => flags,
+        };
         self.send(
             UsbChannel::Control,
             Lane::Control,
@@ -352,9 +371,24 @@ async fn write_tunnel(
     mut write: impl AsyncWrite + Unpin,
     mut lanes: Readers,
     media: &Media<VideoWork>,
+    mut credits: mpsc::Receiver<()>,
+    mut acks: mpsc::Receiver<()>,
 ) -> Result<()> {
-    let mut active = None;
+    let mut active: Option<VideoWork> = None;
+    let mut credit_deadline = None;
     loop {
+        if acks.try_recv().is_ok() {
+            write_video_credit(&mut write).await?;
+        }
+        if credit_deadline.is_some() && credits.try_recv().is_ok() {
+            credit_deadline = None;
+            if active
+                .as_ref()
+                .is_some_and(|video| video.offset == video.annex_b.len())
+            {
+                let _ = active.take().unwrap().complete.send(());
+            }
+        }
         let reliable = tokio::select! {
             biased;
             item = lanes.input.recv() => item,
@@ -379,7 +413,7 @@ async fn write_tunnel(
             let payload = movement.encode()?;
             let frame = UsbMuxFrame::new(UsbChannel::Cursor, 1, Bytes::copy_from_slice(&payload))?;
             write_frame(&mut write, frame).await?;
-        } else if let Some(video) = &mut active {
+        } else if let Some(video) = active.as_mut().filter(|_| credit_deadline.is_none()) {
             let end = (video.offset + VIDEO_CHUNK).min(video.annex_b.len());
             let flags = (if video.offset != 0 { CONTINUATION } else { 0 })
                 | (if end < video.annex_b.len() { MORE } else { 0 });
@@ -388,19 +422,35 @@ async fn write_tunnel(
             write.write_all(&video.annex_b[video.offset..end]).await?;
             write.flush().await?;
             video.offset = end;
-            if end == video.annex_b.len() {
-                let _ = active.take().unwrap().complete.send(());
-            }
+            credit_deadline = Some(tokio::time::Instant::now() + VIDEO_CREDIT_TIMEOUT);
         } else {
             tokio::select! {
                 biased;
                 item = lanes.input.recv() => finish_write(&mut write, item).await?,
                 item = lanes.cursor.recv() => finish_write(&mut write, item).await?,
                 item = lanes.control.recv() => finish_write(&mut write, item).await?,
+                Some(()) = acks.recv() => write_video_credit(&mut write).await?,
+                Some(()) = credits.recv(), if credit_deadline.is_some() => {
+                    credit_deadline = None;
+                    if active.as_ref().is_some_and(|video| video.offset == video.annex_b.len()) {
+                        let _ = active.take().unwrap().complete.send(());
+                    }
+                }
+                _ = async { tokio::time::sleep_until(credit_deadline.unwrap()).await }, if credit_deadline.is_some() => {
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "USB video fragment credit timed out").into());
+                }
                 _ = wake => {}
             }
         }
     }
+}
+
+async fn write_video_credit(write: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
+    write_frame(
+        write,
+        UsbMuxFrame::new(UsbChannel::Control, VIDEO_CREDIT, Bytes::new())?,
+    )
+    .await
 }
 
 async fn finish_write(write: &mut (impl AsyncWrite + Unpin), item: Option<Outbound>) -> Result<()> {
@@ -426,6 +476,9 @@ struct Inbound {
     media: Arc<Media<ReassembledFrame>>,
     peer: Arc<OnceLock<DeviceId>>,
     role: UsbRole,
+    credit: mpsc::Sender<()>,
+    ack: mpsc::Sender<()>,
+    peer_credit: AtomicBool,
 }
 
 impl Inbound {
@@ -440,6 +493,18 @@ impl Inbound {
                         if let Some(frame) = assemble_video(&mut video, flags, header, bytes)? {
                             self.media.push(frame.vflags, frame);
                         }
+                        if self.peer_credit.load(Ordering::Relaxed) {
+                            self.ack
+                                .try_send(())
+                                .map_err(|_| TransportError::WrongChannel)?;
+                        }
+                    }
+                    (UsbChannel::Control, VIDEO_CREDIT, UsbRole::Host)
+                        if frame.payload.is_empty() && self.peer_credit.load(Ordering::Relaxed) =>
+                    {
+                        self.credit
+                            .try_send(())
+                            .map_err(|_| TransportError::WrongChannel)?;
                     }
                     (UsbChannel::Cursor, 1, UsbRole::Client) => {
                         self.media.move_cursor(CursorMove::decode(&frame.payload)?);
@@ -487,6 +552,15 @@ impl Inbound {
             _ => None,
         };
         if let Some(id) = hello {
+            let credit = header.flags & VIDEO_CREDIT != 0;
+            if self.role == UsbRole::Host && !credit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "USB client requires an update for receiver-confirmed video fragments",
+                )
+                .into());
+            }
+            self.peer_credit.store(credit, Ordering::Relaxed);
             self.peer
                 .set(id)
                 .map_err(|_| TransportError::WrongChannel)?;
@@ -608,7 +682,9 @@ mod tests {
     #[tokio::test]
     async fn realtime_preempts_fragmented_video_and_pending_video_coalesces() {
         timeout_test(async {
-            let (host, mut cable) = tokio::io::duplex(128);
+            // This sink has enough local capacity for the entire frame.
+            // Delay receiver credit to simulate a slow ADB/Android consumer.
+            let (host, mut cable) = tokio::io::duplex(VIDEO_CHUNK * 8);
             let host = UsbSession::new(host, UsbRole::Host, LinkType::Usb3);
             let sender = host.sender();
             let submit = |frame_id, key, size| {
@@ -635,8 +711,7 @@ mod tests {
                 header.payload_len as usize,
                 USB_VIDEO_HEADER_LEN + VIDEO_CHUNK
             );
-            // The outbound cable buffer stays blocked on the video fragment
-            // while the opposite direction delivers input.
+            // Reverse-direction input still flows with a video fragment outstanding.
             let hello = ControlMessage::ClientHello(ClientHello {
                 proto_ver: PROTOCOL_VERSION,
                 device_id: [1; 16],
@@ -652,7 +727,7 @@ mod tests {
             let hello = UsbMuxFrame::new(
                 UsbChannel::Control,
                 0,
-                encode_message(Lane::Control, &hello, 0).unwrap(),
+                encode_message(Lane::Control, &hello, VIDEO_CREDIT).unwrap(),
             )
             .unwrap();
             write_frame(&mut cable, hello).await.unwrap();
@@ -694,7 +769,7 @@ mod tests {
             });
             let control = sender.send_control(&ping, 0);
             tokio::pin!(control);
-            // Queue the control message while the first fragment is blocked.
+            // Queue control and movement before acknowledging the first fragment.
             assert!(
                 std::future::poll_fn(|cx| std::task::Poll::Ready(control.as_mut().poll(cx)))
                     .await
@@ -717,15 +792,26 @@ mod tests {
             let (header, bytes) = read_mux(&mut cable).await;
             assert_eq!(header.channel, UsbChannel::Cursor);
             assert_eq!(CursorMove::decode(&bytes).unwrap(), movement);
+            let mut byte = [0];
+            assert!(
+                tokio::time::timeout(Duration::from_millis(30), cable.read_exact(&mut byte),)
+                    .await
+                    .is_err(),
+                "video advanced before receiver credit"
+            );
+            write_video_credit(&mut cable).await.unwrap();
             let (header, bytes) = read_mux(&mut cable).await;
             assert_eq!(header.flags, CONTINUATION);
             assert_eq!(UsbVideoHeader::decode(&bytes).unwrap().frame_id, 1);
+            write_video_credit(&mut cable).await.unwrap();
             active.wait().await.unwrap();
             let (_, bytes) = read_mux(&mut cable).await;
             assert_eq!(UsbVideoHeader::decode(&bytes).unwrap().frame_id, 3);
+            write_video_credit(&mut cable).await.unwrap();
             key.wait().await.unwrap();
             let (_, bytes) = read_mux(&mut cable).await;
             assert_eq!(UsbVideoHeader::decode(&bytes).unwrap().frame_id, 5);
+            write_video_credit(&mut cable).await.unwrap();
             latest.wait().await.unwrap();
         })
         .await;

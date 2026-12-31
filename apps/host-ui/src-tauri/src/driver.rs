@@ -1,7 +1,11 @@
 use std::{
     collections::BTreeSet,
-    env, fs,
-    os::windows::process::CommandExt,
+    env, fs, io,
+    mem::size_of,
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -9,7 +13,41 @@ use std::{
 use paddesk_display::{VddBackend, VirtualDisplayBackend};
 use paddesk_host::BackendProbeInfo;
 use serde::Serialize;
+use windows::{
+    core::{w, PCWSTR, PWSTR},
+    Win32::{
+        Foundation::{CloseHandle, LocalFree, ERROR_ALREADY_EXISTS, HANDLE, HLOCAL, WAIT_OBJECT_0},
+        Security::{
+            Authorization::{
+                ConvertSecurityDescriptorToStringSecurityDescriptorW,
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+                SDDL_REVISION_1, SE_FILE_OBJECT,
+            },
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            CreateDirectoryW, CreateFileW, FileAttributeTagInfo, GetFileInformationByHandleEx,
+            FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+            READ_CONTROL,
+        },
+        System::{
+            Com::CoTaskMemFree,
+            SystemInformation::GetSystemDirectoryW,
+            Threading::{GetExitCodeProcess, WaitForSingleObject, INFINITE},
+        },
+        UI::{
+            Shell::{
+                FOLDERID_ProgramData, IsUserAnAdmin, SHGetKnownFolderPath, ShellExecuteExW,
+                KF_FLAG_DEFAULT, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+            },
+            WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, SW_HIDE},
+        },
+    },
+};
 
+pub const ELEVATED_INSTALL: &str = "--install-vdd-elevated";
 const SCRIPT: &str = "install-vdd.ps1";
 const DRIVER_FILES: &[(&str, &[u8])] = &[
     (
@@ -82,49 +120,221 @@ impl Diagnostics {
     }
 }
 
-fn package_at(directory: &Path) -> Option<Vec<(&'static str, Vec<u8>)>> {
-    DRIVER_FILES
-        .iter()
-        .map(|&(name, embedded)| {
-            let bytes = fs::read(directory.join(name)).ok()?;
-            (bytes == embedded).then_some((name, bytes))
-        })
-        .collect()
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: This wrapper owns the non-inherited handle returned by Win32.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+struct LocalAllocation(HLOCAL);
+
+impl Drop for LocalAllocation {
+    fn drop(&mut self) {
+        // SAFETY: The security API allocated this pointer with LocalAlloc.
+        let _ = unsafe { LocalFree(Some(self.0)) };
+    }
+}
+
+fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    value.as_ref().encode_wide().chain([0]).collect()
+}
+
+fn system_directory() -> Result<PathBuf, String> {
+    let mut path = [0; 260];
+    // SAFETY: The length is taken from the live, writable buffer.
+    let length = unsafe { GetSystemDirectoryW(Some(&mut path)) } as usize;
+    if length == 0 || length >= path.len() {
+        return Err("无法定位 Windows 系统目录".into());
+    }
+    Ok(std::ffi::OsString::from_wide(&path[..length]).into())
 }
 
 pub fn install() -> Result<(), String> {
-    let exe = env::current_exe().map_err(|error| error.to_string())?;
-    let local_package = exe
-        .ancestors()
-        .skip(1)
-        .map(|directory| directory.join("drivers").join("vdd"))
-        .find_map(|directory| package_at(&directory));
+    let exe = wide(env::current_exe().map_err(|error| error.to_string())?);
+    let parameters = wide(ELEVATED_INSTALL);
+    let directory = wide(system_directory()?);
+    let mut launch = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(exe.as_ptr()),
+        lpParameters: PCWSTR(parameters.as_ptr()),
+        lpDirectory: PCWSTR(directory.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    // SAFETY: All strings are NUL-terminated and live through the synchronous launch.
+    unsafe { ShellExecuteExW(&mut launch) }
+        .map_err(|error| format!("无法启动管理员驱动安装程序：{error}"))?;
+    if launch.hProcess.is_invalid() {
+        return Err("无法取得驱动安装进程".into());
+    }
+    let process = OwnedHandle(launch.hProcess);
+    let mut code = 0;
+    // SAFETY: The process handle remains valid through the wait and exit-code query.
+    unsafe {
+        if WaitForSingleObject(process.0, INFINITE) != WAIT_OBJECT_0 {
+            return Err(io::Error::last_os_error().to_string());
+        }
+        GetExitCodeProcess(process.0, &mut code).map_err(|error| error.to_string())?;
+    }
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(format!("驱动安装未完成（退出代码 {code}）"))
+    }
+}
 
-    // Copy the verified bytes into a fresh directory before running the
-    // elevated installer, which reads its companion files from that directory.
+const STAGE_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+fn open_install_directory(path: &Path) -> Result<OwnedHandle, String> {
+    let path_w = wide(path);
+    let sddl = wide(STAGE_SDDL);
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: The descriptor out pointer is writable and the input string is NUL-terminated.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            None,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    let _descriptor = LocalAllocation(HLOCAL(descriptor.0));
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0,
+        bInheritHandle: false.into(),
+    };
+    // SAFETY: The descriptor and path remain valid for this atomic directory creation.
+    match unsafe { CreateDirectoryW(PCWSTR(path_w.as_ptr()), Some(&attributes)) } {
+        Ok(()) => {}
+        Err(error) if error.code() == ERROR_ALREADY_EXISTS.to_hresult() => {}
+        Err(error) => return Err(format!("无法创建安全目录 {}：{error}", path.display())),
+    }
+    // SAFETY: The path buffer is valid. Open the directory itself and deny rename/delete while using it.
+    let directory = OwnedHandle(
+        unsafe {
+            CreateFileW(
+                PCWSTR(path_w.as_ptr()),
+                READ_CONTROL.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                None,
+            )
+        }
+        .map_err(|error| format!("无法打开安全目录 {}：{error}", path.display()))?,
+    );
+    let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+    // SAFETY: The live directory handle and exact-size tag buffer are valid.
+    unsafe {
+        GetFileInformationByHandleEx(
+            directory.0,
+            FileAttributeTagInfo,
+            (&mut tag as *mut FILE_ATTRIBUTE_TAG_INFO).cast(),
+            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(format!("安装目录包含重解析点：{}", path.display()));
+    }
+    let security = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    let mut actual = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: The open directory handle identifies this exact object and the out pointer is writable.
+    unsafe {
+        GetSecurityInfo(
+            directory.0,
+            SE_FILE_OBJECT,
+            security,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut actual),
+        )
+    }
+    .ok()
+    .map_err(|error| error.to_string())?;
+    let _actual = LocalAllocation(HLOCAL(actual.0));
+    let mut rendered = PWSTR::null();
+    // SAFETY: The security descriptor remains owned here and the output points to a writable PWSTR.
+    unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            actual,
+            SDDL_REVISION_1,
+            security,
+            &mut rendered,
+            None,
+        )
+    }
+    .map_err(|error| error.to_string())?;
+    let _rendered = LocalAllocation(HLOCAL(rendered.0.cast()));
+    // SAFETY: Win32 returned a live NUL-terminated SDDL string.
+    let rendered = unsafe { rendered.to_string() }.map_err(|error| error.to_string())?;
+    if rendered.replacen("D:PAI(", "D:P(", 1) != STAGE_SDDL {
+        return Err(format!("安装目录的所有者或权限不安全：{}", path.display()));
+    }
+    Ok(directory)
+}
+
+pub fn install_elevated() -> Result<(), String> {
+    // SAFETY: Checks membership of the caller's current token and takes no pointers.
+    if !unsafe { IsUserAnAdmin() }.as_bool() {
+        return Err("请通过控制面板授权管理员权限".into());
+    }
+    // SAFETY: The known-folder ID is static. On success the shell allocates the NUL-terminated result.
+    let program_data =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_ProgramData, KF_FLAG_DEFAULT, None) }
+            .map_err(|error| error.to_string())?;
+    // SAFETY: Read the returned path while its allocation remains live, then free it once.
+    let root = unsafe {
+        let path = std::ffi::OsString::from_wide(program_data.as_wide());
+        CoTaskMemFree(Some(program_data.0.cast()));
+        PathBuf::from(path).join("PadDesk")
+    };
+    let _root_handle = open_install_directory(&root)?;
+    let install_root = root.join("vdd-install");
+    let _install_handle = open_install_directory(&install_root)?;
     let stage = tempfile::Builder::new()
-        .prefix("paddesk-vdd-")
-        .tempdir()
+        .prefix("stage-")
+        .tempdir_in(install_root)
         .map_err(|error| error.to_string())?;
-    let files = local_package.unwrap_or_else(|| {
-        DRIVER_FILES
-            .iter()
-            .map(|&(name, bytes)| (name, bytes.to_vec()))
-            .collect()
-    });
-    for (name, bytes) in files {
+    for &(name, bytes) in DRIVER_FILES {
         fs::write(stage.path().join(name), bytes).map_err(|error| error.to_string())?;
     }
 
-    let powershell = PathBuf::from(env::var_os("SystemRoot").ok_or("无法定位 Windows 目录")?)
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    // The vendored script handles UAC and waits for the elevated process.
+    let system = system_directory()?;
+    let windows = system.parent().ok_or("无法定位 Windows 目录")?;
+    let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
     let result = Command::new(powershell)
         .creation_flags(CREATE_NO_WINDOW)
         .current_dir(stage.path())
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .env_clear()
+        .env("SystemRoot", windows)
+        .env("windir", windows)
+        .env("PATH", &system)
+        .env(
+            "PSModulePath",
+            system.join(r"WindowsPowerShell\v1.0\Modules"),
+        )
+        .env("TEMP", stage.path())
+        .env("TMP", stage.path())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
         .arg(stage.path().join(SCRIPT))
-        .arg("-Silent")
+        .args(["-Silent", "-NoElevate"])
         .output()
         .map_err(|error| format!("无法启动驱动安装程序：{error}"))?;
     if result.status.success() {
@@ -137,4 +347,17 @@ pub fn install() -> Result<(), String> {
             detail.trim()
         ))
     }
+}
+
+pub fn show_install_error(error: &str) {
+    let message = wide(error);
+    // SAFETY: Both strings are NUL-terminated and remain valid until the modal dialog closes.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(message.as_ptr()),
+            w!("PadDesk 驱动安装失败"),
+            MB_ICONERROR,
+        )
+    };
 }

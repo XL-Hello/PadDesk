@@ -67,6 +67,26 @@ impl VddBackend {
         }
     }
 
+    /// Recover a marker left by this process after its display controller has stopped.
+    /// The caller must serialize this operation with all controller starts in this process.
+    pub fn cleanup_orphans_after_shutdown(&mut self) -> Result<usize, DisplayError> {
+        self.cleanup_markers(true)
+    }
+
+    fn cleanup_markers(&mut self, controller_stopped: bool) -> Result<usize, DisplayError> {
+        let store = MarkerStore::local()?;
+        let _guard = store.guard()?;
+        let Some(marker) = store.read()? else {
+            return Ok(0);
+        };
+        if marker.is_live()? && !(controller_stopped && marker.belongs_to_current_process()?) {
+            return Ok(0);
+        }
+        let reclaimed = Self::reclaim(&marker)?;
+        store.remove()?;
+        Ok(reclaimed)
+    }
+
     /// Executes one driver command. A response is optional and depends on the driver.
     /// Session management should use the backend trait to handle crash recovery.
     pub fn send_driver_command(
@@ -375,17 +395,7 @@ impl VirtualDisplayBackend for VddBackend {
     }
 
     fn cleanup_orphans(&mut self) -> Result<usize, DisplayError> {
-        let store = MarkerStore::local()?;
-        let _guard = store.guard()?;
-        let Some(marker) = store.read()? else {
-            return Ok(0);
-        };
-        if marker.is_live()? {
-            return Ok(0);
-        }
-        let reclaimed = Self::reclaim(&marker)?;
-        store.remove()?;
-        Ok(reclaimed)
+        self.cleanup_markers(false)
     }
 }
 

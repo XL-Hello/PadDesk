@@ -1,15 +1,15 @@
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 use paddesk_host::{start_host, DeviceId, HostEventRx};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, RunEvent, State, WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::{
     driver::{self, Diagnostics},
-    state::{trust_store, AppState, Codec, Preset, Settings, Snapshot},
+    state::{trust_store, AppState, Codec, PanelLifecycle, Preset, Settings, Snapshot},
 };
 
 const MAIN: &str = "main";
@@ -52,13 +52,7 @@ async fn start_service(
 #[tauri::command]
 async fn stop_service(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let mut service = state.lock().await;
-    let result = match service.running_host() {
-        Some(host) => host
-            .shutdown()
-            .await
-            .map_err(|error| format!("停止服务失败：{error:#}")),
-        None => Ok(()),
-    };
+    let result = service.cleanup_displays(true).await;
     service.notice = result.as_ref().err().cloned();
     drop(service);
     publish(&app).await;
@@ -208,6 +202,14 @@ fn open_panel(app: &AppHandle) -> tauri::Result<()> {
 fn bring_up_panel(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        {
+            let state = handle.state::<Mutex<PanelLifecycle>>();
+            let mut lifecycle = state.lock().unwrap();
+            if lifecycle.window_closing {
+                lifecycle.pending_reopen = true;
+                return;
+            }
+        }
         if let Err(error) = open_panel(&handle) {
             eprintln!("PadDesk control panel: {error}");
         }
@@ -217,13 +219,10 @@ fn bring_up_panel(app: &AppHandle) {
 async fn tray_reclaim(app: AppHandle) {
     let state = app.state::<AppState>();
     let mut service = state.lock().await;
-    if let Some(host) = service.running_host() {
-        service.notice = host
-            .reclaim_display_now()
-            .await
-            .err()
-            .map(|error| format!("回收虚拟屏失败：{error:#}"));
+    if service.exiting {
+        return;
     }
+    service.notice = service.cleanup_displays(false).await.err();
     let show_error = service.notice.is_some();
     drop(service);
     if show_error {
@@ -240,13 +239,8 @@ async fn tray_quit(app: AppHandle) {
     }
     let error = if service.installing {
         Some("驱动安装正在进行，请完成或取消 UAC 后退出".into())
-    } else if let Some(host) = service.running_host() {
-        host.shutdown()
-            .await
-            .err()
-            .map(|error| format!("关停时回收失败：{error:#}"))
     } else {
-        None
+        service.cleanup_displays(true).await.err()
     };
     if let Some(error) = error {
         service.notice = Some(error);
@@ -306,6 +300,7 @@ pub fn run() {
             bring_up_panel(app)
         }))
         .manage(AppState::default())
+        .manage(Mutex::new(PanelLifecycle::default()))
         .setup(|app| {
             let handle = app.handle();
             setup_tray(handle)?;
@@ -338,14 +333,26 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("failed to initialize PadDesk Host")
-        .run(|_, event| {
-            // Closing the last window drops its WebView2 controller. Only the
-            // explicit tray exit, after shutdown, requests an exit code.
-            if let RunEvent::ExitRequested {
+        .run(|app, event| match event {
+            RunEvent::ExitRequested {
                 api, code: None, ..
-            } = event
-            {
-                api.prevent_exit();
+            } => api.prevent_exit(),
+            RunEvent::WindowEvent { label, event, .. } if label == MAIN => {
+                let state = app.state::<Mutex<PanelLifecycle>>();
+                let mut lifecycle = state.lock().unwrap();
+                match event {
+                    WindowEvent::CloseRequested { .. } => lifecycle.window_closing = true,
+                    WindowEvent::Destroyed => {
+                        lifecycle.window_closing = false;
+                        let reopen = std::mem::take(&mut lifecycle.pending_reopen);
+                        drop(lifecycle);
+                        if reopen {
+                            bring_up_panel(app);
+                        }
+                    }
+                    _ => {}
+                }
             }
+            _ => {}
         });
 }

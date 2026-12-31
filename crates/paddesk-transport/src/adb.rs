@@ -521,7 +521,9 @@ async fn connect_direct(
     })
     .await??;
 
-    let (stream, bridge) = async_io::duplex(USB_WRITE * 2);
+    // The mux also waits for receiver credit on either ADB path. Keep the
+    // direct bridge bounded to one ADB payload while a bulk WRTE is pending.
+    let (stream, bridge) = async_io::duplex(USB_WRITE);
     tokio::spawn(async move {
         if let Err(error) = run_bridge(read, write, bridge, remote, version, max_data).await {
             tracing::debug!(%error, "ADB Bulk tunnel stopped");
