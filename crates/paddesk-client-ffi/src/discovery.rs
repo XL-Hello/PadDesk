@@ -1,7 +1,7 @@
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashMap, time::Duration};
 
 use paddesk_transport::{
-    discovery::{BroadcastBrowser, DiscoveredHost, MdnsBrowser, MdnsEvent},
+    discovery::{lan_address_rank, BroadcastBrowser, DiscoveredHost, MdnsBrowser, MdnsEvent},
     identity::DiscoveryId,
 };
 use tokio::time;
@@ -18,8 +18,7 @@ pub(crate) async fn discover_hosts(timeout: Duration) -> Result<Vec<FfiDiscovere
         )));
     }
     let (mut mdns, mut broadcast) = (mdns.ok(), broadcast.ok());
-    let mut seen = HashSet::new();
-    let mut hosts = Vec::new();
+    let mut hosts = HashMap::new();
     loop {
         let event = tokio::select! {
             biased;
@@ -43,36 +42,86 @@ pub(crate) async fn discover_hosts(timeout: Duration) -> Result<Vec<FfiDiscovere
         };
         match event {
             Ok(host) => {
-                if let Some(host) = format_host(host, &mut seen) {
-                    hosts.push(host);
-                }
+                merge_host(&mut hosts, host);
             }
             Err(error) if mdns.is_none() && broadcast.is_none() => {
-                return if hosts.is_empty() {
-                    Err(FfiError::operation(format_args!(
+                if hosts.is_empty() {
+                    return Err(FfiError::operation(format_args!(
                         "discovery stopped: {error}"
-                    )))
-                } else {
-                    Ok(hosts)
-                };
+                    )));
+                }
+                break;
             }
             Err(_) => {}
         }
     }
+    let mut hosts: Vec<_> = hosts.into_values().map(|(_, host)| host).collect();
+    hosts.sort_unstable_by(|a, b| a.host_id_hex.cmp(&b.host_id_hex));
     Ok(hosts)
 }
 
-fn format_host(host: DiscoveredHost, seen: &mut HashSet<DiscoveryId>) -> Option<FfiDiscoveredHost> {
-    let addr = host
+fn merge_host(hosts: &mut HashMap<DiscoveryId, (u8, FfiDiscoveredHost)>, host: DiscoveredHost) {
+    let Some((rank, addr)) = host
         .addresses
-        .iter()
-        .find(|addr| addr.is_ipv4())
-        .or_else(|| host.addresses.first())?;
+        .into_iter()
+        .filter_map(|addr| Some((lan_address_rank(addr.ip())?, addr)))
+        .min()
+    else {
+        return;
+    };
     let ad = host.advertisement;
-    seen.insert(ad.id).then(|| FfiDiscoveredHost {
-        host_id_hex: hex::encode(ad.id),
-        host_name: ad.name,
-        address: addr.to_string(),
-        codecs: ad.codecs,
-    })
+    if hosts
+        .get(&ad.id)
+        .is_none_or(|(best_rank, _)| rank < *best_rank)
+    {
+        hosts.insert(
+            ad.id,
+            (
+                rank,
+                FfiDiscoveredHost {
+                    host_id_hex: hex::encode(ad.id),
+                    host_name: ad.name,
+                    address: addr.to_string(),
+                    codecs: ad.codecs,
+                },
+            ),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paddesk_transport::discovery::Advertisement;
+
+    const ID: DiscoveryId = [7; 8];
+
+    fn host(address: &str) -> DiscoveredHost {
+        DiscoveredHost {
+            advertisement: Advertisement::new(ID, "PadDesk"),
+            addresses: vec![address.parse().unwrap()],
+        }
+    }
+
+    #[test]
+    fn link_local_does_not_hide_subsequent_ipv4() {
+        let mut hosts = HashMap::new();
+        merge_host(&mut hosts, host("[fe80::bb6d:1%4]:47890"));
+        assert!(hosts.is_empty());
+        merge_host(&mut hosts, host("192.168.1.20:47890"));
+        assert_eq!(hosts[&ID].1.address, "192.168.1.20:47890");
+    }
+
+    #[test]
+    fn private_ipv4_upgrades_lower_rank_candidates_for_the_same_host() {
+        let mut hosts = HashMap::new();
+        merge_host(&mut hosts, host("[fd00::1]:47890"));
+        assert_eq!(hosts[&ID].1.address, "[fd00::1]:47890");
+        merge_host(&mut hosts, host("8.8.8.8:47890"));
+        assert_eq!(hosts[&ID].1.address, "8.8.8.8:47890");
+        merge_host(&mut hosts, host("192.168.1.20:47890"));
+        merge_host(&mut hosts, host("[fd00::2]:47890"));
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[&ID].1.address, "192.168.1.20:47890");
+    }
 }

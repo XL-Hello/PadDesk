@@ -76,6 +76,12 @@ pub enum TransportError {
     VideoDropped,
 }
 
+impl TransportError {
+    pub fn is_quic_timeout(&self) -> bool {
+        matches!(self, Self::Connection(quinn::ConnectionError::TimedOut))
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct QuicAddress {
     pub addr: SocketAddr,
@@ -332,6 +338,10 @@ impl TransportSession {
 
     pub fn peer_id(&self) -> DeviceId {
         identity::device_id(self.state.peer_fingerprint)
+    }
+
+    pub fn peer_address(&self) -> SocketAddr {
+        self.state.connection.remote_address()
     }
 
     pub fn is_trusted(&self) -> bool {

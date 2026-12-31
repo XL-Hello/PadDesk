@@ -13,6 +13,14 @@ pub struct FfiDiscoveredHost {
 }
 
 #[derive(uniffi::Record)]
+pub struct FfiSessionInfo {
+    pub host_id_hex: String,
+    pub host_name: String,
+    pub address: String,
+    pub is_usb: bool,
+}
+
+#[derive(uniffi::Record)]
 pub struct FfiDisplayReq {
     pub width: u16,
     pub height: u16,

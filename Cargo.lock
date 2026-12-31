@@ -3248,6 +3248,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "hex",
+ "if-addrs",
  "mdns-sd",
  "nusb",
  "paddesk-protocol",

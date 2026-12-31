@@ -5,7 +5,12 @@ use paddesk_protocol::{
     AuthState, CodecCap, CodecId, ColorRange, ControlMessage, CursorMove, DisplayConfigAck,
     LinkType, ServerHello, UsbVideoHeader, VideoFlags, PROTOCOL_VERSION,
 };
-use paddesk_transport::usb_session::{UsbRole, UsbSession};
+use paddesk_transport::{
+    identity::{Identity, TrustStore},
+    quic::QuicTransport,
+    usb_session::{UsbRole, UsbSession},
+    Transport,
+};
 use tokio::{io::duplex, sync::oneshot};
 
 use super::*;
@@ -112,16 +117,24 @@ fn cancel_usb_listen_wakes_waiter_and_allows_relisten() {
     let waiter = {
         let client = Arc::clone(&client);
         thread::spawn(move || {
-            let result = client.runtime.block_on(client.usb.wait(async {
-                started.send(()).unwrap();
-                future::pending::<Result<(), FfiError>>().await
-            }));
+            let result = client.runtime.block_on(client.usb.wait(
+                FfiError::UsbListenInProgress,
+                FfiError::UsbListenCanceled,
+                async {
+                    started.send(()).unwrap();
+                    future::pending::<Result<(), FfiError>>().await
+                },
+            ));
             finished.send(result).unwrap();
         })
     };
     ready.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(matches!(
-        client.runtime.block_on(client.usb.wait(async { Ok(()) })),
+        client.runtime.block_on(client.usb.wait(
+            FfiError::UsbListenInProgress,
+            FfiError::UsbListenCanceled,
+            async { Ok(()) }
+        )),
         Err(FfiError::UsbListenInProgress)
     ));
     client.cancel_usb_listen();
@@ -133,7 +146,126 @@ fn cancel_usb_listen_wakes_waiter_and_allows_relisten() {
     client.cancel_usb_listen();
     assert!(client
         .runtime
-        .block_on(client.usb.wait(async { Ok(()) }))
+        .block_on(client.usb.wait(
+            FfiError::UsbListenInProgress,
+            FfiError::UsbListenCanceled,
+            async { Ok(()) }
+        ))
+        .is_ok());
+}
+
+#[test]
+fn cancelling_lan_connect_while_pin_callback_is_open_closes_the_connection() {
+    struct BlockingPin {
+        entered: mpsc::Sender<String>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl PairingPinProvider for BlockingPin {
+        fn request_pin(&self, host_name: String) -> Option<String> {
+            self.entered.send(host_name).unwrap();
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(10));
+            None
+        }
+    }
+
+    let scratch = tempfile::tempdir().unwrap();
+    let client =
+        PadDeskClient::new(scratch.path().join("client").to_str().unwrap().into()).unwrap();
+    let identity = Arc::new(Identity::load_or_create(scratch.path().join("host.toml")).unwrap());
+    let host_id = hex::encode(identity.discovery_id());
+    let (address, host) = client.runtime.block_on(async {
+        let transport = QuicTransport::listen(
+            "127.0.0.1:0".parse().unwrap(),
+            identity.clone(),
+            TrustStore::new(scratch.path().join("trusted.toml")),
+        )
+        .unwrap();
+        let address = transport.local_addr().unwrap();
+        let host = tokio::spawn(async move {
+            let session = transport.accept().await.unwrap();
+            session.receiver().recv_control().await.unwrap().unwrap();
+            let challenge = session.start_pairing().unwrap();
+            let sender = session.sender();
+            sender
+                .send_control(
+                    &ControlMessage::ServerHello(ServerHello {
+                        proto_ver: PROTOCOL_VERSION,
+                        host_id: identity.device_id(),
+                        host_name: "PIN test host".into(),
+                        auth_state: AuthState::PairRequired,
+                        encoders: vec![CodecCap::H264],
+                        vdd_available: false,
+                    }),
+                    0,
+                )
+                .await
+                .unwrap();
+            sender
+                .send_control(&ControlMessage::PairChallenge(challenge.message()), 0)
+                .await
+                .unwrap();
+            session.closed().await;
+        });
+        (address.to_string(), host)
+    });
+
+    let (entered, pin_requested) = mpsc::channel();
+    let (release_pin, release) = mpsc::channel();
+    let (finished, result) = mpsc::channel();
+    client.cancel_lan_connect();
+    let connect = {
+        let client = Arc::clone(&client);
+        let address = address.clone();
+        thread::spawn(move || {
+            let provider = BlockingPin {
+                entered,
+                release: Mutex::new(release),
+            };
+            let attempt = client.connect_lan(
+                address,
+                Some(host_id),
+                None,
+                Some(Box::new(provider)),
+                test_display_req(),
+            );
+            finished.send(attempt).unwrap();
+        })
+    };
+    assert_eq!(
+        pin_requested.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "PIN test host"
+    );
+    assert!(matches!(
+        client.connect_lan(address, None, None, None, test_display_req()),
+        Err(FfiError::LanConnectInProgress)
+    ));
+    client.cancel_lan_connect();
+    assert!(matches!(
+        result.recv_timeout(Duration::from_secs(2)).unwrap(),
+        Err(FfiError::Cancelled)
+    ));
+    client.runtime.block_on(async {
+        time::timeout(Duration::from_secs(2), host)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    release_pin.send(()).unwrap();
+    connect.join().unwrap();
+    assert!(client
+        .runtime
+        .block_on(
+            client
+                .lan
+                .wait(FfiError::LanConnectInProgress, FfiError::Cancelled, async {
+                    Ok(())
+                })
+        )
         .is_ok());
 }
 
@@ -225,6 +357,11 @@ fn video_read_distinguishes_timeout_frame_and_closed_session() {
     });
     let session = client.session(core);
     drop(client);
+    let info = session.session_info();
+    assert_eq!(info.host_id_hex, "0101010101010101");
+    assert_eq!(info.host_name, "test host");
+    assert!(info.address.is_empty());
+    assert!(info.is_usb);
     assert!(session.next_video_frame(0).unwrap().is_none());
     assert!(session.next_video_frame(5).unwrap().is_none());
     send_frame.send(()).unwrap();

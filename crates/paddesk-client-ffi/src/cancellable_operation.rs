@@ -5,28 +5,30 @@ use tokio::sync::watch;
 use crate::FfiError;
 
 #[derive(Default)]
-pub(crate) struct UsbListen {
+pub(crate) struct CancellableOperation {
     active: Mutex<Option<watch::Sender<bool>>>,
 }
 
-impl UsbListen {
+impl CancellableOperation {
     pub(crate) async fn wait<T>(
         &self,
-        listen: impl Future<Output = Result<T, FfiError>>,
+        in_progress: FfiError,
+        cancelled: FfiError,
+        operation: impl Future<Output = Result<T, FfiError>>,
     ) -> Result<T, FfiError> {
         let (cancel, mut canceled) = watch::channel(false);
         {
             let mut active = self.active.lock().unwrap();
             if active.is_some() {
-                return Err(FfiError::UsbListenInProgress);
+                return Err(in_progress);
             }
             *active = Some(cancel);
         }
-        let _reset = ActiveListen(&self.active);
+        let _reset = ActiveOperation(&self.active);
         tokio::select! {
             biased;
-            _ = canceled.changed() => Err(FfiError::UsbListenCanceled),
-            result = listen => result,
+            _ = canceled.changed() => Err(cancelled),
+            result = operation => result,
         }
     }
 
@@ -37,9 +39,9 @@ impl UsbListen {
     }
 }
 
-struct ActiveListen<'a>(&'a Mutex<Option<watch::Sender<bool>>>);
+struct ActiveOperation<'a>(&'a Mutex<Option<watch::Sender<bool>>>);
 
-impl Drop for ActiveListen<'_> {
+impl Drop for ActiveOperation<'_> {
     fn drop(&mut self) {
         *self.0.lock().unwrap() = None;
     }

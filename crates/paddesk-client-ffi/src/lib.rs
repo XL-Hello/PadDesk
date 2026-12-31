@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod cancellable_operation;
 mod discovery;
 mod records;
-#[cfg(any(target_os = "android", target_os = "linux", test))]
-mod usb_listen;
 
 #[cfg(test)]
 mod tests;
@@ -13,25 +12,30 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
+    thread,
     time::Duration,
 };
 
 use paddesk_client_core::{Client, ClientConfig};
 use paddesk_protocol::{
-    KeyEvent, MouseEvent, Platform, TouchFrame, TouchPoint, MAX_TOUCH_CONTACTS,
+    KeyEvent, LinkType, MouseEvent, Platform, TouchFrame, TouchPoint, MAX_TOUCH_CONTACTS,
 };
 use paddesk_transport::{discovery::QUIC_PORT, identity::DiscoveryId, quic::QuicAddress};
-use tokio::{runtime::Runtime, time};
+use tokio::{runtime::Runtime, sync::oneshot, time};
+
+use cancellable_operation::CancellableOperation;
 
 pub use records::{
-    FfiCursorSnapshot, FfiDiscoveredHost, FfiDisplayAck, FfiDisplayReq, FfiHudStats, FfiTouchPoint,
-    FfiVideoFrame,
+    FfiCursorSnapshot, FfiDiscoveredHost, FfiDisplayAck, FfiDisplayReq, FfiHudStats,
+    FfiSessionInfo, FfiTouchPoint, FfiVideoFrame,
 };
 
 uniffi::setup_scaffolding!();
 
 #[uniffi::export(callback_interface)]
 pub trait PairingPinProvider: Send + Sync {
+    /// Return None when dismissing the PIN prompt. The caller should dismiss the prompt
+    /// when the connection attempt ends, including on cancellation or timeout.
     fn request_pin(&self, host_name: String) -> Option<String>;
 }
 
@@ -51,6 +55,10 @@ pub enum FfiError {
     VideoReadInProgress,
     #[error("{reason}")]
     Operation { reason: String },
+    #[error("a LAN connection attempt is already active")]
+    LanConnectInProgress,
+    #[error("LAN connection cancelled")]
+    Cancelled,
 }
 
 impl FfiError {
@@ -72,8 +80,9 @@ impl FfiError {
 pub struct PadDeskClient {
     state_dir: PathBuf,
     runtime: Arc<Runtime>,
+    lan: CancellableOperation,
     #[cfg(any(target_os = "android", target_os = "linux", test))]
-    usb: usb_listen::UsbListen,
+    usb: CancellableOperation,
 }
 
 #[uniffi::export]
@@ -96,8 +105,9 @@ impl PadDeskClient {
         Ok(Arc::new(Self {
             state_dir,
             runtime: Arc::new(runtime),
+            lan: CancellableOperation::default(),
             #[cfg(any(target_os = "android", target_os = "linux", test))]
-            usb: usb_listen::UsbListen::default(),
+            usb: CancellableOperation::default(),
         }))
     }
 
@@ -135,22 +145,39 @@ impl PadDeskClient {
             pin,
             trust_loopback: false,
         };
-        let client = self
-            .runtime
-            .block_on(Client::connect_with_pin_provider(
-                &self.state_dir,
-                config,
-                move |host_name| async move {
-                    let pin = pin_provider
-                        .and_then(|provider| provider.request_pin(host_name))
-                        .ok_or_else(|| std::io::Error::other("pairing PIN was not provided"))?;
-                    Ok(pin)
-                },
-            ))
-            .map_err(|error| {
-                FfiError::operation(format_args!("LAN connection failed: {error:#}"))
-            })?;
+        let client = self.runtime.block_on(self.lan.wait(
+            FfiError::LanConnectInProgress,
+            FfiError::Cancelled,
+            async {
+                Client::connect_with_pin_provider(
+                    &self.state_dir,
+                    config,
+                    move |host_name| async move {
+                        let missing_pin = || std::io::Error::other("pairing PIN was not provided");
+                        let provider = pin_provider.ok_or_else(missing_pin)?;
+                        let (reply, pin) = oneshot::channel();
+                        // The foreign callback can block. Keep it outside the runtime so neither
+                        // cancelling the attempt nor dropping the runtime waits for the UI.
+                        thread::Builder::new()
+                            .name("paddesk-pairing-pin".into())
+                            .spawn(move || {
+                                let _ = reply.send(provider.request_pin(host_name));
+                            })?;
+                        Ok(pin.await?.ok_or_else(missing_pin)?)
+                    },
+                )
+                .await
+                .map_err(|error| {
+                    FfiError::operation(format_args!("LAN connection failed: {error:#}"))
+                })
+            },
+        ))?;
         Ok(self.session(client))
+    }
+
+    /// Cancels the active LAN attempt from another thread. Safe to call while idle.
+    pub fn cancel_lan_connect(&self) {
+        self.lan.cancel();
     }
 
     /// Blocks for an Android/Linux abstract socket connection and negotiation.
@@ -172,13 +199,17 @@ impl PadDeskClient {
                 mode: req.mode(),
                 device_name: req.device_name,
             };
-            let client = self.runtime.block_on(self.usb.wait(async {
-                paddesk_client_core::listen_android_usb_abstract(&socket_name, config)
-                    .await
-                    .map_err(|error| {
-                        FfiError::operation(format_args!("USB connection failed: {error:#}"))
-                    })
-            }))?;
+            let client = self.runtime.block_on(self.usb.wait(
+                FfiError::UsbListenInProgress,
+                FfiError::UsbListenCanceled,
+                async {
+                    paddesk_client_core::listen_android_usb_abstract(&socket_name, config)
+                        .await
+                        .map_err(|error| {
+                            FfiError::operation(format_args!("USB connection failed: {error:#}"))
+                        })
+                },
+            ))?;
             Ok(self.session(client))
         }
         #[cfg(not(any(target_os = "android", target_os = "linux")))]
@@ -233,6 +264,15 @@ pub struct PadDeskSession {
 
 #[uniffi::export]
 impl PadDeskSession {
+    pub fn session_info(&self) -> FfiSessionInfo {
+        FfiSessionInfo {
+            host_id_hex: hex::encode(self.client.host_id),
+            host_name: self.client.host_name.clone(),
+            address: self.client.peer_address.clone().unwrap_or_default(),
+            is_usb: self.client.link_type != LinkType::Lan,
+        }
+    }
+
     pub fn negotiated_display(&self) -> FfiDisplayAck {
         (&self.client.display).into()
     }

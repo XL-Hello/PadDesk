@@ -15,9 +15,9 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use paddesk_protocol::*;
 use paddesk_transport::{
-    discovery::{BroadcastBrowser, DiscoveredHost, MdnsBrowser, MdnsEvent},
+    discovery::{BroadcastBrowser, DiscoveredHost, MdnsBrowser, MdnsEvent, QUIC_PORT},
     fec::{ReassembledFrame, VideoEvent, VideoReassembler},
-    identity::{DiscoveryId, Identity, TrustStore},
+    identity::{discovery_id, DiscoveryId, Identity, TrustStore},
     quic::{QuicAddress, QuicTransport},
     usb_session::{UsbRole, UsbSession},
     Datagram, PadDeskSession, ReceivedMessage, Transport, TransportError,
@@ -30,6 +30,9 @@ use tokio::{
 pub use cursor::{CursorCache, CursorShape, CursorSnapshot};
 pub use stats::HudStats;
 use stats::Stats;
+
+const QUIC_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub enum Input {
     Touch(TouchFrame),
@@ -75,7 +78,7 @@ pub async fn serve_usb_tunnel(
         auto: false,
     };
     time::timeout(
-        Duration::from_secs(60),
+        NEGOTIATION_TIMEOUT,
         Client::start_session(
             session,
             None,
@@ -164,6 +167,10 @@ fn unique_address(seen: &mut HashSet<DiscoveryId>, host: &DiscoveredHost) -> Opt
 
 pub struct Client {
     pub display: DisplayConfigAck,
+    pub host_id: DiscoveryId,
+    pub host_name: String,
+    pub peer_address: Option<String>,
+    pub link_type: LinkType,
     pub dry_run_input: bool,
     pub cursor: watch::Receiver<CursorSnapshot>,
     pub hud: watch::Receiver<HudStats>,
@@ -296,7 +303,21 @@ impl Client {
             IpAddr::V6(Ipv6Addr::UNSPECIFIED)
         };
         let transport = QuicTransport::client(SocketAddr::new(ip, 0), identity.clone(), trust)?;
-        let session = transport.connect(config.address).await?.into();
+        let target = config.address.addr;
+        let firewall_hint = || {
+            format!("QUIC connection to {target} timed out. Verify both devices are on the same LAN subnet and Windows Firewall allows inbound UDP on the target port (PadDesk default UDP {QUIC_PORT})")
+        };
+        let session = time::timeout(QUIC_CONNECT_TIMEOUT, transport.connect(config.address))
+            .await
+            .with_context(firewall_hint)?
+            .map_err(|error| {
+                let message = if error.is_quic_timeout() {
+                    firewall_hint()
+                } else {
+                    format!("QUIC connection to {target} failed")
+                };
+                anyhow::Error::new(error).context(message)
+            })?;
         let offer = ClientOffer {
             device_name: config.device_name,
             platform: config.platform,
@@ -304,15 +325,19 @@ impl Client {
             pin: config.pin,
             auto: config.trust_loopback && config.address.addr.ip().is_loopback(),
         };
-        Self::start_session(
-            session,
-            Some(transport),
-            &identity,
-            offer,
-            request_pin,
-            epoch,
+        time::timeout(
+            NEGOTIATION_TIMEOUT,
+            Self::start_session(
+                session.into(),
+                Some(transport),
+                &identity,
+                offer,
+                request_pin,
+                epoch,
+            ),
         )
         .await
+        .with_context(|| format!("LAN session negotiation or pairing with {target} timed out"))?
     }
 
     async fn start_session<F: Future<Output = Result<String>>>(
@@ -357,6 +382,10 @@ impl Client {
             "incompatible host protocol"
         );
         if let Some(lan) = lan {
+            ensure!(
+                server.host_id == lan.peer_id(),
+                "ServerHello identity does not match the LAN peer certificate"
+            );
             match server.auth_state {
                 AuthState::Trusted if lan.is_trusted() => {}
                 AuthState::Trusted if auto => lan.trust_loopback_peer()?,
@@ -368,7 +397,7 @@ impl Client {
                     };
                     let pin = match config.pin {
                         Some(pin) => pin,
-                        None => request_pin(server.host_name).await?,
+                        None => request_pin(server.host_name.clone()).await?,
                     };
                     let proof = lan.answer_pairing(&challenge, pin.trim())?;
                     sender
@@ -406,6 +435,7 @@ impl Client {
         } else {
             session.link()
         };
+        let peer_address = lan.map(|lan| lan.peer_address().to_string());
         let (hud_send, hud) = watch::channel(HudStats::new(display.applied_codec, link));
         let (stop, mut shutdown) = watch::channel(false);
         let frames = Arc::new(FrameSlot::default());
@@ -440,6 +470,10 @@ impl Client {
         });
         Ok(Self {
             display,
+            host_id: discovery_id(server.host_id),
+            host_name: server.host_name,
+            peer_address,
+            link_type: link,
             dry_run_input,
             cursor,
             hud,
@@ -737,6 +771,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unresponsive_quic_peer_times_out_with_lan_and_firewall_diagnostics() {
+        let scratch = tempfile::tempdir().unwrap();
+        // Keep the socket bound and silent so the client gets no QUIC handshake or ICMP rejection.
+        let silent_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = silent_peer.local_addr().unwrap();
+        let config = ClientConfig {
+            address: QuicAddress {
+                addr: target,
+                expected_id: None,
+            },
+            device_name: "test client".into(),
+            platform: Platform::Windows,
+            mode: DisplayConfigReq {
+                width: 640,
+                height: 480,
+                refresh_hz: 60,
+                orientation: 0,
+                codec: CodecId::H264,
+                quality_preset: QualityPreset::SharpOffice,
+                target_bitrate_kbps: 4000,
+            },
+            pin: None,
+            trust_loopback: false,
+        };
+        let result = time::timeout(
+            Duration::from_secs(12),
+            Client::connect(scratch.path(), config),
+        )
+        .await
+        .expect("QUIC connect exceeded the 8-second deadline");
+        let error = result
+            .err()
+            .expect("silent UDP peer accepted a connection")
+            .to_string();
+        for text in [
+            target.to_string().as_str(),
+            "timed out",
+            "same LAN subnet",
+            "Windows Firewall",
+            "UDP 47890",
+        ] {
+            assert!(error.contains(text), "missing {text:?} in {error:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn corrupted_video_requests_idr_and_leaves_input_and_control_alive() {
         let scratch = tempfile::tempdir().unwrap();
         let host_path = scratch.path().join("host");
@@ -848,7 +928,12 @@ mod tests {
         };
         let client_path = scratch.path().join("client");
         let client = async {
+            let address = config.address.addr.to_string();
             let client = Client::connect(&client_path, config).await.unwrap();
+            assert_eq!(client.host_id, identity.discovery_id());
+            assert_eq!(client.host_name, "Test Host");
+            assert_eq!(client.peer_address.as_deref(), Some(address.as_str()));
+            assert_eq!(client.link_type, LinkType::Lan);
             assert_eq!(client.next_frame().await.unwrap().frame.frame_id, 1);
             client
                 .try_send_input(Input::Key(KeyEvent {
