@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/paddesk-protocol", "crates/paddesk-display"]
+members = [
+    "crates/paddesk-protocol",
+    "crates/paddesk-display",
+    "crates/paddesk-capture",
+    "crates/paddesk-codec",
+]
 resolver = "2"
 
 [workspace.package]
