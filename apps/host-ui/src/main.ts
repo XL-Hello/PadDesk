@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { create as createQr } from "qrcode";
 import "./style.css";
@@ -94,6 +94,75 @@ function feedback(id: string, message = "", error = false, temporary = false) {
   element.classList.toggle("success", temporary && !error);
   setText(id, message);
   if (temporary) feedbackTimers.set(id, window.setTimeout(() => feedback(id), 4500));
+}
+
+function bindNavigation() {
+  const navigation = document.querySelector<HTMLElement>(".navigation")!;
+  const tabs = [...navigation.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+  const narrow = window.matchMedia("(max-width: 799px)");
+  const updateOrientation = () => navigation.setAttribute("aria-orientation", narrow.matches ? "horizontal" : "vertical");
+  narrow.addEventListener("change", updateOrientation);
+  updateOrientation();
+
+  function activate(index: number) {
+    tabs.forEach((tab, order) => {
+      const active = order === index;
+      tab.tabIndex = active ? 0 : -1;
+      tab.setAttribute("aria-selected", String(active));
+      el(tab.getAttribute("aria-controls")!).hidden = !active;
+    });
+  }
+
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => activate(index));
+    tab.addEventListener("keydown", (event) => {
+      let next: number;
+      switch (event.key) {
+        case narrow.matches ? "ArrowLeft" : "ArrowUp":
+          next = (index + tabs.length - 1) % tabs.length;
+          break;
+        case narrow.matches ? "ArrowRight" : "ArrowDown":
+          next = (index + 1) % tabs.length;
+          break;
+        case "Home":
+          next = 0;
+          break;
+        case "End":
+          next = tabs.length - 1;
+          break;
+        default:
+          return;
+      }
+      event.preventDefault();
+      activate(next);
+      tabs[next].focus();
+    });
+  });
+}
+
+function bindWindowControls() {
+  if (!isTauri()) return;
+  const panel = getCurrentWebviewWindow();
+  const maximize = el<HTMLButtonElement>("window-maximize");
+  const reportError = (error: unknown) => feedback("window-feedback", `! 窗口操作失败：${String(error)}`, true, true);
+  let revision = 0;
+
+  async function updateMaximizeButton() {
+    const request = ++revision;
+    const maximized = await panel.isMaximized();
+    if (request !== revision) return;
+    const label = maximized ? "还原" : "最大化";
+    maximize.title = label;
+    maximize.setAttribute("aria-label", label);
+    el("maximize-icon").toggleAttribute("hidden", maximized);
+    el("restore-icon").toggleAttribute("hidden", !maximized);
+  }
+
+  el<HTMLButtonElement>("window-minimize").onclick = () => void panel.minimize().catch(reportError);
+  maximize.onclick = () => void panel.toggleMaximize().then(updateMaximizeButton).catch(reportError);
+  el<HTMLButtonElement>("window-close").onclick = () => void panel.close().catch(reportError);
+  window.addEventListener("resize", () => void updateMaximizeButton().catch(reportError));
+  void updateMaximizeButton().catch(reportError);
 }
 
 function readTransport(): Transport {
@@ -240,6 +309,8 @@ function renderDevices(snapshot: Snapshot) {
     deviceListKey = key;
   }
   setText("device-count", `${devices.length} 台`);
+  setText("nav-device-count", devices.length);
+  el("nav-device-count").setAttribute("aria-label", `在线设备 ${devices.length} 台`);
   el("device-empty").hidden = devices.length > 0;
   setText("device-empty", snapshot.running
     ? "打开平板上的 PadDesk 待机页，或通过 USB 连接并授权调试。"
@@ -289,15 +360,16 @@ function renderDetail(snapshot: Snapshot) {
 
   const client = snapshot.connectedClient;
   el("session").hidden = !client;
-  if (client) {
-    setText("client-name", `${client.name} · ${client.link}`);
-    setText("live-resolution", resLabel(client.width, client.height));
-    setText("live-hz", `${client.hz} Hz`);
-    setText("live-codec", codecNames[client.codec]);
-    setText("live-fps", `${client.fps.toFixed(1)} FPS`);
-    setText("live-rtt", `${client.rttMs.toFixed(1)} ms`);
-    setText("live-bitrate", `${(client.bitrateKbps / 1000).toFixed(1)} Mbps`);
-  }
+  el("stream-empty").hidden = Boolean(client);
+  const clientName = client ? `${client.name} · ${client.link}` : "";
+  setText("client-name", clientName);
+  el("client-name").title = clientName;
+  setText("live-resolution", client ? resLabel(client.width, client.height) : "—");
+  setText("live-hz", client ? `${client.hz} Hz` : "—");
+  setText("live-codec", client ? codecNames[client.codec] : "—");
+  setText("live-fps", client ? `${client.fps.toFixed(1)} FPS` : "—");
+  setText("live-rtt", client ? `${client.rttMs.toFixed(1)} ms` : "—");
+  setText("live-bitrate", client ? `${(client.bitrateKbps / 1000).toFixed(1)} Mbps` : "—");
   disconnect.hidden = !client;
   recover.hidden = !snapshot.running || Boolean(device?.connected);
   disconnect.disabled = recover.disabled = Boolean(pending) || Boolean(snapshot.pairingRequest);
@@ -385,9 +457,12 @@ function renderDriver(snapshot: Snapshot) {
   setText("vdd-version", vdd.installedVersion ?? "—");
   setText("vdd-pipe", vdd.pipeStatus ?? "—");
   setText("vdd-resolutions", vdd.resolutionCount ?? "—");
-  badge("vdd-status", vdd.pipeConnected ? "✓ 已就绪"
-    : vdd.installedVersion ? "! 管道未就绪" : vdd.supportedVersion ? "· 未安装" : "· 待检测",
-  vdd.pipeConnected ? "success" : vdd.installedVersion ? "warning" : "");
+  const status = vdd.pipeConnected ? "✓ 已就绪"
+    : vdd.installedVersion ? "! 管道未就绪" : vdd.supportedVersion ? "· 未安装" : "· 待检测";
+  const state = vdd.pipeConnected ? "success" : vdd.installedVersion ? "warning" : "";
+  badge("vdd-status", status, state);
+  setText("summary-vdd", status);
+  el("summary-vdd").className = state;
   setText("vdd-target", snapshot.running ? "停止服务后可安装"
     : vdd.supportedVersion ? `安装版本 ${vdd.supportedVersion} · 需 UAC` : "需通过 Windows UAC");
   el("vdd-detail").hidden = !vdd.detail;
@@ -398,6 +473,7 @@ function renderDriver(snapshot: Snapshot) {
 
 function renderPairing(request: Pairing | null) {
   el("pairing").hidden = !request;
+  el("nav-pairing-pending").hidden = !request;
   if (!request) return;
   el("pair-actions").hidden = request.outbound;
   setText("pair-message", request.outbound
@@ -415,7 +491,11 @@ function render(snapshot: Snapshot) {
       ?? snapshot.discoveredDevices[0])?.deviceKey;
   }
   setText("host-name", snapshot.hostName);
-  badge("service-status", snapshot.running ? "✓ 运行中" : "· 已停止", snapshot.running ? "success" : "");
+  el("host-name").title = snapshot.hostName;
+  const serviceStatus = snapshot.running ? "✓ 运行中" : "· 已停止";
+  badge("service-status", serviceStatus, snapshot.running ? "success" : "");
+  setText("summary-service", serviceStatus);
+  el("summary-service").classList.toggle("success", snapshot.running);
   toggle.classList.toggle("primary", !snapshot.running);
   buttonState(toggle, snapshot.running ? "停止服务" : "启动服务", Boolean(pending) || snapshot.installing);
   feedback("host-notice", snapshot.error ? `! ${snapshot.error}` : "", true);
@@ -587,4 +667,6 @@ try {
   // Keep the HTML defaults if the stored transport settings are unavailable.
 }
 retry.onclick = () => void initialize();
+bindNavigation();
+bindWindowControls();
 void initialize();

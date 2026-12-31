@@ -16,10 +16,13 @@
         "label": "main",
         "create": false,
         "title": "PadDesk Host",
-        "width": 1120,
-        "height": 760,
-        "minWidth": 560,
-        "minHeight": 450,
+        "width": 1080,
+        "height": 680,
+        "minWidth": 720,
+        "minHeight": 520,
+        "decorations": false,
+        "resizable": true,
+        "shadow": true,
         "center": true,
         "theme": "Dark"
       }

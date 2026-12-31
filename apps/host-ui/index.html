@@ -7,156 +7,208 @@
     <title>PadDesk Host</title>
   </head>
   <body>
-    <main class="dashboard">
-      <header class="page-header">
-        <div class="brand">
-          <img src="/dualscreen.png" width="48" height="48" alt="" />
-          <div>
-            <h1>PadDesk Host</h1>
-            <p id="host-name" class="caption"></p>
-          </div>
+    <div class="dashboard">
+      <header class="titlebar">
+        <div class="brand" data-tauri-drag-region="deep">
+          <img src="/dualscreen.png" width="20" height="20" alt="" />
+          <h1>PadDesk Host</h1>
+          <span id="host-name" class="badge host-name"></span>
         </div>
-        <div class="actions">
+        <div class="titlebar-service">
           <span id="service-status" class="badge" role="status">· 正在读取状态</span>
-          <button id="toggle" class="wide-action" disabled>启动服务</button>
+          <button id="toggle" disabled>启动服务</button>
+        </div>
+        <div class="window-controls">
+          <button id="window-minimize" class="window-button" type="button" aria-label="最小化" title="最小化">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14" /></svg>
+          </button>
+          <button id="window-maximize" class="window-button" type="button" aria-label="最大化" title="最大化">
+            <svg id="maximize-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="1" /></svg>
+            <svg id="restore-icon" viewBox="0 0 24 24" aria-hidden="true" hidden>
+              <rect x="4" y="8" width="12" height="12" rx="1" /><path d="M8 8V5a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-3" />
+            </svg>
+          </button>
+          <button id="window-close" class="window-button" type="button" aria-label="关闭" title="关闭">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg>
+          </button>
         </div>
       </header>
 
-      <div id="host-notice" class="notice" role="alert" hidden></div>
-      <div id="service-feedback" class="notice" role="status" hidden></div>
-      <div id="operation" class="notice" role="status" hidden></div>
-      <button id="retry" hidden>重试读取状态</button>
-
-      <div class="workspace">
-        <div class="device-area">
-          <section id="pairing" class="panel pairing" aria-labelledby="pairing-heading" hidden>
-            <h2 id="pairing-heading">核对配对码</h2>
-            <p id="pair-message" role="status"></p>
-            <p id="pair-pin" class="numeric pin"></p>
-            <div class="actions" id="pair-actions">
-              <button id="approve" class="primary">允许配对</button>
-              <button id="reject">拒绝</button>
-            </div>
-            <p id="pair-feedback" class="feedback" role="status" hidden></p>
-          </section>
-          <section class="panel" aria-labelledby="devices-heading">
-            <div class="panel-heading">
-              <h2 id="devices-heading">在线设备</h2>
-              <span id="device-count" class="caption numeric"></span>
-            </div>
-            <p id="device-empty" class="caption">启动服务后可查找设备。</p>
-            <ul id="device-list" class="device-list"></ul>
-            <p id="device-feedback" class="feedback" role="status" hidden></p>
-          </section>
-        </div>
-
-        <section class="panel detail" aria-labelledby="detail-heading">
-          <h2 id="detail-heading">显示与画质</h2>
-          <p id="detail-empty" class="caption">选择在线设备后可设置分辨率、刷新率、编码和码率。</p>
-          <div id="detail-device" class="detail-device" hidden>
-            <p id="selected-name" class="selected-name"></p>
-            <p id="selected-caps" class="caption numeric"></p>
-            <div class="fields">
-              <label>分辨率 <select id="resolution" class="numeric" disabled></select></label>
-              <label>刷新率 <select id="hz" class="numeric" disabled></select></label>
-              <label>视频编码 <select id="codec" disabled></select></label>
-              <label>目标码率 <select id="bitrate" class="numeric" disabled></select></label>
-            </div>
-            <p id="preset-hint" class="caption"></p>
-            <div class="actions">
-              <button id="apply" class="primary wide-action" disabled>连接设备</button>
-              <button id="reclaim" hidden>断开并回收</button>
-            </div>
+      <div class="shell">
+        <aside class="sidebar">
+          <div class="navigation" role="tablist" aria-label="宿主端设置" aria-orientation="vertical">
+            <button id="tab-connection" type="button" role="tab" aria-selected="true" aria-controls="view-connection">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8m-4-4v4" /></svg>
+              <span>连接与画质</span>
+              <span id="nav-device-count" class="badge numeric" aria-label="在线设备 0 台">0</span>
+            </button>
+            <button id="tab-pairing" type="button" role="tab" aria-selected="false" aria-controls="view-pairing" tabindex="-1">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3H3v6m12-6h6v6M3 15v6h6m12-6v6h-6M8 12h8" /></svg>
+              <span>扫码与配对</span>
+              <span id="nav-pairing-pending" class="pending-indicator" hidden>待确认</span>
+            </button>
+            <button id="tab-service" type="button" role="tab" aria-selected="false" aria-controls="view-service" tabindex="-1">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /><path d="M7 7.5h.01M7 16.5h.01m4-9h6m-6 9h6" /></svg>
+              <span>驱动与服务</span>
+            </button>
           </div>
-          <p id="detail-feedback" class="feedback" role="status" hidden></p>
+          <dl class="sidebar-summary">
+            <div><dt>服务</dt><dd id="summary-service">· 正在读取</dd></div>
+            <div><dt>VDD 驱动</dt><dd id="summary-vdd">· 待检测</dd></div>
+          </dl>
+        </aside>
 
-          <div id="session" class="session" hidden>
-            <div class="panel-heading">
-              <p id="client-name" class="selected-name"></p>
-              <span class="badge success">✓ 已连接</span>
-            </div>
-            <dl class="telemetry numeric">
-              <div><dt>分辨率</dt><dd id="live-resolution"></dd></div>
-              <div><dt>刷新率</dt><dd id="live-hz"></dd></div>
-              <div><dt>编码格式</dt><dd id="live-codec"></dd></div>
-              <div><dt>接收帧率</dt><dd id="live-fps"></dd></div>
-              <div><dt>往返延迟</dt><dd id="live-rtt"></dd></div>
-              <div><dt>实时码率</dt><dd id="live-bitrate"></dd></div>
-            </dl>
-          </div>
-          <div class="actions maintenance">
-            <button id="disconnect" hidden>断开（8 秒宽限）</button>
-            <button id="recover" hidden>回收虚拟屏</button>
-          </div>
-        </section>
-
-        <div class="service-area">
-          <section class="panel" aria-labelledby="lan-heading">
-            <div class="panel-heading">
-              <h2 id="lan-heading">扫码报到兜底</h2>
-              <span id="lan-status" class="badge"></span>
-            </div>
-            <div class="qr-layout">
-              <div id="qr" class="qr caption">等待监听</div>
-              <div class="qr-details">
-                <label>本机 IPv4 <select id="address" class="numeric" disabled></select></label>
-                <p class="caption numeric">监听端口 <span id="port"></span></p>
-                <button id="copy" disabled>复制链接</button>
+        <main class="workspace">
+          <div class="global-alerts">
+            <div id="window-feedback" class="notice" role="alert" hidden></div>
+            <div id="host-notice" class="notice" role="alert" hidden></div>
+            <div id="service-feedback" class="notice" role="status" hidden></div>
+            <div id="operation" class="notice" role="status" hidden></div>
+            <button id="retry" hidden>重试读取状态</button>
+            <section id="pairing" class="panel pairing" aria-labelledby="pairing-heading" hidden>
+              <div>
+                <h2 id="pairing-heading">核对配对码</h2>
+                <p id="pair-message" role="status"></p>
               </div>
+              <p id="pair-pin" class="numeric pin"></p>
+              <div class="actions" id="pair-actions">
+                <button id="approve" class="primary">允许配对</button>
+                <button id="reject">拒绝</button>
+              </div>
+              <p id="pair-feedback" class="feedback" role="status" hidden></p>
+            </section>
+          </div>
+
+          <section id="view-connection" class="view connection-view" role="tabpanel" aria-labelledby="tab-connection" tabindex="0">
+            <section class="panel" aria-labelledby="devices-heading">
+              <div class="panel-heading">
+                <h2 id="devices-heading">在线设备</h2>
+                <span id="device-count" class="caption numeric"></span>
+              </div>
+              <p id="device-empty" class="caption">启动服务后可查找设备。</p>
+              <ul id="device-list" class="device-list"></ul>
+              <p id="device-feedback" class="feedback" role="status" hidden></p>
+            </section>
+
+            <div class="connection-detail">
+              <section class="panel detail" aria-labelledby="detail-heading">
+                <h2 id="detail-heading">显示与画质</h2>
+                <p id="detail-empty" class="caption">选择在线设备后可设置分辨率、刷新率、编码和码率。</p>
+                <div id="detail-device" class="detail-device" hidden>
+                  <div class="selection-heading">
+                    <p id="selected-name" class="selected-name"></p>
+                    <p id="selected-caps" class="capability caption numeric"></p>
+                  </div>
+                  <div class="fields">
+                    <label>分辨率 <select id="resolution" class="numeric" disabled></select></label>
+                    <label>刷新率 <select id="hz" class="numeric" disabled></select></label>
+                    <label>视频编码 <select id="codec" disabled></select></label>
+                    <label>目标码率 <select id="bitrate" class="numeric" disabled></select></label>
+                  </div>
+                  <p id="preset-hint" class="caption"></p>
+                  <div class="actions">
+                    <button id="apply" class="primary wide-action" disabled>连接设备</button>
+                    <button id="reclaim" hidden>断开并回收</button>
+                  </div>
+                </div>
+                <p id="detail-feedback" class="feedback" role="status" hidden></p>
+              </section>
+
+              <section class="panel stream-panel" aria-labelledby="stream-heading">
+                <div class="panel-heading">
+                  <h2 id="stream-heading">实时串流状态</h2>
+                  <div id="session" class="stream-connection" hidden>
+                    <p id="client-name" class="caption" title=""></p>
+                    <span class="badge success">✓ 已连接</span>
+                  </div>
+                </div>
+                <p id="stream-empty" class="caption">连接在线设备后，在这里查看串流画质、帧率和网络延迟。</p>
+                <dl class="telemetry numeric">
+                  <div><dt>分辨率</dt><dd id="live-resolution">—</dd></div>
+                  <div><dt>刷新率</dt><dd id="live-hz">—</dd></div>
+                  <div><dt>编码格式</dt><dd id="live-codec">—</dd></div>
+                  <div><dt>接收帧率</dt><dd id="live-fps">—</dd></div>
+                  <div><dt>往返延迟</dt><dd id="live-rtt">—</dd></div>
+                  <div><dt>实时码率</dt><dd id="live-bitrate">—</dd></div>
+                </dl>
+                <div class="actions maintenance">
+                  <button id="disconnect" hidden>断开（8 秒宽限）</button>
+                  <button id="recover" hidden>回收虚拟屏</button>
+                </div>
+              </section>
             </div>
-            <p id="lan-hint" class="caption"></p>
-            <p id="lan-feedback" class="feedback" role="status" hidden></p>
           </section>
 
-          <section class="panel" aria-labelledby="vdd-heading">
-            <div class="panel-heading">
-              <h2 id="vdd-heading">虚拟显示驱动</h2>
-              <span id="vdd-status" class="badge"></span>
-            </div>
-            <dl class="driver-details numeric">
-              <div><dt>已装版本</dt><dd id="vdd-version"></dd></div>
-              <div><dt>Named Pipe</dt><dd id="vdd-pipe"></dd></div>
-              <div><dt>可用分辨率</dt><dd id="vdd-resolutions"></dd></div>
-            </dl>
-            <p id="vdd-detail" class="caption" hidden></p>
-            <div class="actions">
-              <button id="install" class="wide-action" disabled>静默安装驱动</button>
-              <span class="caption" id="vdd-target">需通过 Windows UAC</span>
-            </div>
-            <p id="vdd-feedback" class="feedback" role="status" hidden></p>
+          <section id="view-pairing" class="view settings-view" role="tabpanel" aria-labelledby="tab-pairing" tabindex="0" hidden>
+            <section class="panel" aria-labelledby="lan-heading">
+              <div class="panel-heading">
+                <h2 id="lan-heading">扫码报到兜底</h2>
+                <span id="lan-status" class="badge"></span>
+              </div>
+              <div class="qr-layout">
+                <div id="qr" class="qr caption">等待监听</div>
+                <div class="qr-details">
+                  <label>本机 IPv4 <select id="address" class="numeric" disabled></select></label>
+                  <p class="caption numeric">监听端口 <span id="port"></span></p>
+                  <button id="copy" disabled>复制链接</button>
+                </div>
+              </div>
+              <p id="lan-hint" class="caption"></p>
+              <p id="lan-feedback" class="feedback" role="status" hidden></p>
+            </section>
+
+            <section class="panel" aria-labelledby="trusted-heading">
+              <div class="panel-heading">
+                <h2 id="trusted-heading">已信任设备</h2>
+                <span id="trust-count" class="caption numeric"></span>
+              </div>
+              <p id="trust-empty" class="caption">首次配对成功后，设备会显示在这里。</p>
+              <ul id="trust-list" class="trust-list"></ul>
+              <p id="trust-feedback" class="feedback" role="status" hidden></p>
+            </section>
           </section>
 
-          <section class="panel" aria-labelledby="trusted-heading">
-            <div class="panel-heading">
-              <h2 id="trusted-heading">已信任设备</h2>
-              <span id="trust-count" class="caption numeric"></span>
-            </div>
-            <p id="trust-empty" class="caption">首次配对成功后，设备会显示在这里。</p>
-            <ul id="trust-list" class="trust-list"></ul>
-            <p id="trust-feedback" class="feedback" role="status" hidden></p>
-          </section>
+          <section id="view-service" class="view settings-view" role="tabpanel" aria-labelledby="tab-service" tabindex="0" hidden>
+            <section class="panel" aria-labelledby="vdd-heading">
+              <div class="panel-heading">
+                <h2 id="vdd-heading">虚拟显示驱动 (MttVDD)</h2>
+                <span id="vdd-status" class="badge"></span>
+              </div>
+              <dl class="driver-details numeric">
+                <div><dt>已装版本</dt><dd id="vdd-version"></dd></div>
+                <div><dt>Named Pipe</dt><dd id="vdd-pipe"></dd></div>
+                <div><dt>可用分辨率</dt><dd id="vdd-resolutions"></dd></div>
+              </dl>
+              <p id="vdd-detail" class="caption" hidden></p>
+              <div class="actions">
+                <button id="install" class="wide-action" disabled>静默安装驱动</button>
+                <span class="caption" id="vdd-target">需通过 Windows UAC</span>
+              </div>
+              <p id="vdd-feedback" class="feedback" role="status" hidden></p>
+            </section>
 
-          <section class="panel" aria-labelledby="services-heading">
-            <h2 id="services-heading">服务设置</h2>
-            <p id="transport-hint" class="caption">启动服务时使用以下设置。</p>
-            <div class="service-setting">
-              <label for="enable-lan">局域网 LAN</label>
-              <input id="enable-lan" type="checkbox" role="switch" checked disabled />
-            </div>
-            <div class="service-setting">
-              <label for="enable-usb">USB 直连</label>
-              <input id="enable-usb" type="checkbox" role="switch" checked disabled />
-            </div>
-            <label class="service-setting">显示后端
-              <select id="backend" disabled>
-                <option value="vdd">虚拟屏 (MttVDD)</option>
-                <option value="mirror">主屏镜像</option>
-              </select>
-            </label>
+            <section class="panel" aria-labelledby="services-heading">
+              <h2 id="services-heading">服务设置</h2>
+              <p id="transport-hint" class="caption">启动服务时使用以下设置。</p>
+              <div class="service-setting">
+                <label for="enable-lan">局域网 LAN</label>
+                <input id="enable-lan" type="checkbox" role="switch" checked disabled />
+              </div>
+              <div class="service-setting">
+                <label for="enable-usb">USB 直连</label>
+                <input id="enable-usb" type="checkbox" role="switch" checked disabled />
+              </div>
+              <label class="service-setting">显示后端
+                <select id="backend" disabled>
+                  <option value="vdd">虚拟屏 (MttVDD)</option>
+                  <option value="mirror">主屏镜像</option>
+                </select>
+              </label>
+            </section>
           </section>
-        </div>
+        </main>
       </div>
-    </main>
+    </div>
     <dialog id="revoke-dialog" aria-labelledby="revoke-heading">
       <form method="dialog">
         <h2 id="revoke-heading">撤销设备信任？</h2>

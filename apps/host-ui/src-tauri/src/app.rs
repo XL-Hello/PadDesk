@@ -200,7 +200,16 @@ async fn watch_host(app: AppHandle, mut events: HostEventRx) {
 fn open_panel(app: &AppHandle) -> tauri::Result<()> {
     let window = match app.get_webview_window(MAIN) {
         Some(window) => window,
-        None => WebviewWindowBuilder::from_config(app, &app.config().app.windows[0])?.build()?,
+        None => {
+            let config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|config| config.label == MAIN)
+                .ok_or_else(|| std::io::Error::other("PadDesk panel window config is missing"))?;
+            WebviewWindowBuilder::from_config(app, config)?.build()?
+        }
     };
     window.unminimize()?;
     window.show()?;
