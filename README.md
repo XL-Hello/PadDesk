@@ -1,127 +1,144 @@
-# PadDesk
+<div align="center">
+  <img src="assets/icons/DualScreen.png" alt="PadDesk Logo" width="88" height="88" />
+  <h1>PadDesk</h1>
+  <p><strong>把你的平板变成 Windows 超低延迟、高刷清晰的第二块屏幕</strong></p>
+  <p>
+    <img src="https://img.shields.io/badge/Engine-Rust-0f766e?style=flat-square" alt="Rust Engine" />
+    <img src="https://img.shields.io/badge/Host-Windows%2010%20%2F%2011-183c3d?style=flat-square" alt="Windows Host" />
+    <img src="https://img.shields.io/badge/Client-Android%20ARM64-183c3d?style=flat-square" alt="Android Client" />
+    <img src="https://img.shields.io/badge/Link-USB%20%26%20LAN-55efd0?style=flat-square&logoColor=062526" alt="USB and LAN" />
+    <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-235653?style=flat-square" alt="Dual License" />
+  </p>
+  <p>
+    <strong>简体中文</strong> · <a href="README.en.md">English</a>
+  </p>
+</div>
 
-**PadDesk** 是一款面向桌面办公双屏扩展与远程交互场景的低延迟虚拟显示器系统，采用 **Rust** 重构核心引擎，支持通过 **USB 直连** 与 **局域网（LAN）** 将 Android 平板或 Windows 桌面端扩展为 Windows 宿主机的高刷副屏。
+---
 
-## 核心特性
+**PadDesk** 是一款面向日常办公、代码编写与多屏扩展场景的开源虚拟显示器软件。使用 **Rust** 重写底层采集、硬件编解码与低延迟传输引擎，支持通过 **USB 数据线直连** 或 **局域网（Wi-Fi）**，将 Android 平板扩展为 Windows 电脑的高分高刷副屏，兼具文字锐利度、跟手操控与低资源占用。
 
-- **全链路 GPU 零拷贝视频管线**：Windows 宿主机采用 `DXGI Desktop Duplication` → `ID3D11VideoProcessor`（BGRA 转 NV12 BT.709）→ `WMF Hardware MFT`（Intel QSV 硬件 HEVC / H.264 编码），热路径全程驻留显存。
-- **控制面与数据面严格隔离**：触控、键鼠、硬件光标形状与位置更新独立于视频通道发送，非 IDR 视频帧采用丢旧保新策略以降低交互延迟。
-- **宿主机主导配置与会话内热切换**：由客户端上报硬件分辨率、刷新率与解码能力上限，宿主机端按设备自由配置并在串流中无缝热更新画质，支持首次配对授权与后续免确认自动连接。
-- **USB 与局域网双模接入**：
-  - **USB**：纯 Rust `nusb` Direct ADB Bulk 隧道（自动兼容本机 `127.0.0.1:5037` Smartsocket 回退）。
-  - **LAN**：QUIC（`quinn`）多通道与 Datagram + Reed-Solomon（RS16）FEC 纠错 + mDNS / UDP 发现 + 离线二维码扫码报到兜底。
-- **开源虚拟显示驱动抽象层**：通过 `VirtualDisplayBackend` 解耦开源 IddCx 虚拟显示驱动（内置 SignPath 有效签名的 `MttVDD 26.12.3.103` 静默集成包），断连或异常退出自动回收虚拟屏。
-- **双端薄荷青统一界面**：Windows 宿主端基于 Tauri v2（无边框一体化标题栏、系统托盘常驻、按设备画质控制与实时串流 KPI）；Android 端基于 Kotlin + Jetpack Compose + `SurfaceView` + `MediaCodec` 硬解（贴边可拖动防遮挡把手与触摸穿透 HUD）。
+## 界面预览
 
-## 目录结构
+### Windows 宿主端控制面板
 
-```text
-PadDesk/
-├── .cargo/                         # Cargo 交叉编译与 Android ARM64 16 KiB 页对齐配置
-├── apps/                           # 终端图形应用
-│   ├── android/                    # Android 平板客户端（Kotlin / Compose / MediaCodec）
-│   └── host-ui/                    # Windows 宿主端控制面板（Tauri v2 / TypeScript）
-├── assets/                         # 品牌与公共静态资源
-│   └── icons/
-│       └── DualScreen.ico          # 应用多尺寸图标源文件
-├── crates/                         # Rust 核心引擎 Workspace
-│   ├── paddesk-protocol/           # 小端序二进制通信协议（跨 Windows / Android）
-│   ├── paddesk-display/            # 虚拟显示驱动抽象层（MttVDD / 主屏镜像）与拓扑控制
-│   ├── paddesk-capture/            # DXGI 零拷贝抓屏与分离光标采集
-│   ├── paddesk-codec/              # D3D11 色转与 WMF 硬件编码（Intel QSV 调优）
-│   ├── paddesk-transport/          # QUIC 多通道、RS16 FEC、服务发现、Ed25519 TOFU 与 USB 隧道
-│   ├── paddesk-input/              # Windows 多屏负坐标映射、原生多点触控与键鼠注入
-│   ├── paddesk-host/               # 宿主机引擎、HostController 库接口与 CLI
-│   ├── paddesk-client-core/        # 客户端会话状态机、帧重组、光标缓存与统计核心
-│   ├── paddesk-client-ffi/         # UniFFI 原生导出层与 Kotlin 绑定
-│   └── paddesk-client-desktop/     # Windows 桌面端纯 Rust 硬解客户端（PadDesk-Viewer）
-├── docs/                           # 项目文档
-│   ├── design/                     # 需求调研、系统架构与通信协议、薄荷青 UI 规范
-│   ├── plans/                      # 阶段任务编排计划
-│   └── reports/                    # 实机基准测试与验收报告
-├── drivers/                        # 第三方虚拟显示驱动与静默安装脚本
-│   └── vdd/                        # SignPath 签名 MttVDD 26.12.3.103（切勿修改签名文件）
-├── AGENTS.md                       # 工程架构不变量与开发规范
-├── Cargo.toml                      # Rust Workspace 根配置
-├── LICENSE-APACHE                  # Apache-2.0 协议
-└── LICENSE-MIT                     # MIT 协议
-```
+无边框薄荷青控制台，统一管理在线设备、按设备保存画质预设、查看实时帧率与延迟，并支持一键打开 Windows 系统屏幕设置：
 
-## 文档导航
+<p align="center">
+  <img src="assets/screenshots/windows-host.png" alt="PadDesk Windows 宿主端控制面板" width="860" />
+</p>
 
-- 需求调研基线：[docs/design/requirements-research.md](docs/design/requirements-research.md)
-- 系统架构与通信协议：[docs/design/architecture-and-protocol.md](docs/design/architecture-and-protocol.md)
-- 跨端 UI 设计规范：[docs/design/ui-guide.md](docs/design/ui-guide.md)
-- Phase 0 / Phase 1 计划：[docs/plans/phase0-plan.md](docs/plans/phase0-plan.md) · [docs/plans/phase1-plan.md](docs/plans/phase1-plan.md)
-- Phase 0 实机压测报告：[docs/reports/phase0-benchmark.md](docs/reports/phase0-benchmark.md)
-- 虚拟显示驱动集成说明：[drivers/vdd/README.md](drivers/vdd/README.md)
+### Android 平板端主界面
 
-## 快速构建
+极简待命页，自动上报屏幕原生分辨率、最高刷新率与硬件解码能力，支持局域网自动发现、USB 即插即连与二维码扫码报到：
 
-### 前置依赖
-- **Windows 宿主端**：Rust 工具链（`x86_64-pc-windows-msvc`）、Node.js 22+、`tauri-cli` v2、Windows 10/11（建议 Intel 核显或支持 WMF 硬件编码的 GPU）。
-- **Android 客户端**：`aarch64-linux-android` Rust target、`cargo-ndk`、JDK 21、Android SDK（API 36）与 Android NDK r30。
+<p align="center">
+  <img src="assets/screenshots/android-client.png" alt="PadDesk Android 平板客户端主界面" width="860" />
+</p>
 
-### 常用命令
+---
 
-```powershell
-# 运行 Rust 工作区测试与静态检查
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+## 核心体验
 
-# 构建 Windows 宿主端免安装 GUI（先编译前端，再构建 Tauri）
-Set-Location apps/host-ui
-npm ci
-npm run build
-Set-Location src-tauri
-cargo tauri build --no-bundle
+- **跟手顺滑，拒绝拖影与卡顿**
+  视频画面与触控、鼠标、键盘、光标彻底分道传输，光标独立渲染，高刷平板可流畅跑至原生高刷新率。
+- **高分清晰，专为办公文字打磨**
+  完整释放平板高分辨率（如 16:10 的 `2880 × 1800`）与 HEVC / H.264 硬件编解码，代码、表格和文档边缘清晰锐利，不设人为局域网画质上限。
+- **电脑端一站式掌控，会话中热切换**
+  平板端打开待命即可，分辨率、刷新率、编码格式与码率全部在 Windows 端统一配置；修改参数后点击 **「应用新设置」** 即可无缝热生效，无需断开重连。
+- **USB 直连 + Wi-Fi 无线双模**
+  - **USB 模式**：插线即用，不依赖局域网质量，抗干扰且低延迟；
+  - **局域网模式**：自动发现同网段设备，同时内置 **扫码报到** 与手动输入地址兜底，复杂路由器环境也能连上。
+- **防遮挡串流操控体验**
+  串流全屏时，工具栏收起为屏幕边缘的极窄薄荷青把手，3 秒无操作自动半透明隐身，可自由拖动并记住停靠位置；性能诊断 HUD 位于底部居中且支持完全触摸穿透。
+- **免安装绿色轻巧，安全防丢窗口**
+  Windows 端为绿色便携单文件，内置开源虚拟显示驱动一键静默安装；关闭窗口自动释放界面内存并驻留托盘，断开或退出时自动回收虚拟屏，窗口安全归位主屏。
 
-# 构建 Android ARM64 Release APK（含 16 KiB 页对齐与校验）
-.\apps\android\build-apk.ps1
-```
+---
 
-## Git Commit 规范
+## 适用环境
 
-所有 Git Commit Message 必须使用中文，遵循 Conventional Commits 规范。
+| 端侧 | 系统与设备要求 | 说明 |
+| --- | --- | --- |
+| **Windows 宿主机** | Windows 10 / 11 (x64) | 推荐 Intel 核显或支持硬件视频编码的显卡；内置已签名开源虚拟屏驱动，无需开启系统测试模式 |
+| **Android 客户端** | Android 12+ (ARM64) | 推荐平板横屏使用（实测机型：Xiaomi Pad 6 Pro，支持 `2880 × 1800 @ 144 Hz`、`HEVC / H.264`） |
+| **连接方式** | USB 数据线 或 同一局域网 Wi-Fi | USB 模式需在平板开发者选项中开启「USB 调试」；无线模式推荐使用 5 GHz Wi-Fi |
 
-### 格式
+---
 
-```text
-<type>(<scope>): <subject>
+## 三步快速上手
 
-<body>
+### 1. 安装虚拟显示驱动（仅首次）
+1. 运行免安装版 `PadDesk-Host.exe`，切换到左侧 **「驱动与服务」** 页面。
+2. 点击 **「静默安装驱动」** 并允许 Windows 管理员（UAC）授权，等待状态变为 **「✓ 已就绪」**。
 
-<footer>
-```
+### 2. 开启平板待命并建立连接
+1. 在平板安装并打开 **PadDesk 副屏**，确认 **「副屏待命」** 开关处于开启状态。
+2. 回到 Windows 端，点击右上角 **「启动服务」**：
+   - **USB 连接**：用数据线将平板连接电脑，左侧 **「在线设备」** 会自动出现带 `USB` 标签的设备；
+   - **局域网连接**：确保电脑与平板处于同一 Wi-Fi，左侧会自动出现带 `LAN` 标签的设备（如路由器屏蔽发现，可在电脑端 **「扫码与配对」** 展示二维码，用平板点击 **「扫码报到」**）。
+3. 选中设备，在右侧 **「显示与画质」** 中选择期望的分辨率、刷新率、编码与码率，点击 **「连接设备」**。
+4. 首次通过局域网连接时，核对 6 位配对码并在平板端点击确认；信任后下次连接将自动静默通过。
 
-### 编写要求
+### 3. 调整副屏位置与缩放
+连接成功后，点击 **「实时串流状态」** 面板底部的 **「打开屏幕设置」**，即可直接跳转 Windows「系统 → 屏幕」，自由拖拽调整副屏在主屏的左/右/上/下方位及缩放比例。
 
-- type 使用小写英文，限定为 feat、fix、refactor、perf、style、docs、test、build、ci、chore、revert。
-- scope 使用简短的中文模块名称，通用变更可以省略。
-- subject 使用简体中文，以动词开头，例如新增、修复、移除、调整、拆分、统一、支持。
-- 使用英文半角括号和冒号，冒号后保留一个空格。
-- 标题尽量控制在 30 个汉字以内，末尾不加标点。
-- 保留必要的英文技术术语、API 名称和专有名词。
-- 禁止使用 Emoji。
-- 禁止使用「本次提交」「进行了」「实现了」等冗余表达。
-- 禁止使用「优化代码」「修复问题」「更新文件」等模糊描述。
-- 根据实际 Git diff 编写提交信息，准确描述变更内容。
-- 简单变更只写标题，复杂变更使用空行分隔正文。
-- 正文使用无序列表，重点说明变更原因、关键改动及影响。
-- 不添加未经验证的效果描述。
-- 不主动添加 AI 署名、生成声明或 Co-Authored-By。
-- 不相关的变更应拆分为独立提交。
+---
 
-### 示例
+## 平板端常用手势与操作
 
-```text
-feat(用户): 支持微信扫码登录
-fix(订单): 修复取消订单后库存未恢复的问题
-refactor(请求): 统一接口异常处理逻辑
-perf(列表): 使用虚拟滚动减少渲染开销
-chore: 清理未使用的依赖
-```
+| 操作 | 效果 |
+| --- | --- |
+| **轻点屏幕边缘薄荷青把手** | 展开/收起紧凑悬浮工具面板（返回主页保活、断开、触控板切换、HUD 开关与快捷键） |
+| **按住边缘把手拖动** | 自由调整把手高度并自动吸附至左/右边缘，自动记住停靠位置 |
+| **三指轻点屏幕** | 快速开启 / 关闭底部触摸穿透性能 HUD（FPS / 延迟 / 解码 / 码率 / 丢包） |
+| **系统返回手势** | 面板展开时先收起面板；面板收起时返回主页并保持后台连接不断开 |
+| **触控 / 触控板模式** | 默认手指直触操控；在悬浮面板可随时切换为相对移动触控板模式，配合 `Esc / Ctrl / Alt / Win / Tab` 快捷键 |
 
-## 开源协议
+---
 
-本项目采用 [MIT](LICENSE-MIT) 与 [Apache-2.0](LICENSE-APACHE) 双协议开源。`drivers/vdd/` 中集成的 `MttVDD` 虚拟显示驱动遵循其上游 MIT 协议，切勿修改其中的已签名驱动二进制文件。
+## 常见问题（FAQ）
+
+<details>
+<summary><strong>Q：局域网里电脑端没有自动搜到平板怎么办？</strong></summary>
+
+部分企业网或路由器会开启 AP 隔离或拦截局域网广播。请在 Windows 端切换到 **「扫码与配对」**，选择当前局域网 IPv4 地址，然后用平板端点击 **「扫码报到」** 或手动输入 `IP:端口` 完成一次报到即可。
+
+</details>
+
+<details>
+<summary><strong>Q：插了数据线，为什么电脑端显示 USB 2 而不是 USB 3？</strong></summary>
+
+请检查：① 使用的线缆是否为支持数据传输的 USB 3.x 线（常见快充线仅含 USB 2.0 线芯）；② C-to-C 线可尝试翻转插头重新插拔；③ 确认平板通知栏中的 USB 用途未限制在低速模式。PadDesk 会如实显示操作系统实际协商出的 USB 链路速度。
+
+</details>
+
+<details>
+<summary><strong>Q：断开连接或异常退出后，电脑上的窗口卡在副屏拖不回来怎么办？</strong></summary>
+
+PadDesk 默认在断开宽限期结束后自动回收虚拟显示器，Windows 会将副屏上的窗口自动移回主屏；你也可以随时在 Windows 端点击 **「断开并回收」**，或右键系统托盘图标选择 **「断开并回收虚拟屏」** 立即恢复单屏。
+
+</details>
+
+<details>
+<summary><strong>Q：为什么 Windows 宿主端关闭窗口后还在运行？</strong></summary>
+
+为了在日常办公时保持极低资源占用，点击右上角关闭按钮会销毁前台界面窗口并最小化到系统托盘继续提供副屏服务。左键单击托盘图标可随时恢复控制面板；如需彻底退出，请右键托盘图标选择 **「退出 PadDesk」**。
+
+</details>
+
+---
+
+## 开发与参与贡献
+
+如果你希望从源码编译 PadDesk、查看 Rust 核心引擎与跨端架构，或参与代码贡献，请先阅读工程开发指南：
+
+- 工程架构、目录结构、编译命令与 Git Commit 规范：[AGENTS.md](AGENTS.md)
+- 设计文档与基准报告：[需求调研](docs/design/requirements-research.md) · [系统架构与协议](docs/design/architecture-and-protocol.md) · [薄荷青 UI 规范](docs/design/ui-guide.md) · [Phase 0 实测报告](docs/reports/phase0-benchmark.md)
+
+---
+
+## 开源协议与致谢
+
+- 本项目基于 [MIT](LICENSE-MIT) 与 [Apache-2.0](LICENSE-APACHE) 双协议开源。
+- 虚拟显示驱动集成自开源项目 [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)（MIT License），感谢社区的持续维护。
