@@ -1,0 +1,25 @@
+[workspace]
+members = ["crates/paddesk-protocol"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.lints.cargo]
+# Transport and host workspace members are added after the protocol scaffold.
+unused_workspace_dependencies = "allow"
+
+[workspace.dependencies]
+bitflags = "2"
+bytes = "1"
+crossbeam-channel = "0.5"
+nusb = "0.2"
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+quinn = "0.11"
+reed-solomon-simd = "3"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+tokio = "1"
+tracing = "0.1"
+windows = "0.62"
