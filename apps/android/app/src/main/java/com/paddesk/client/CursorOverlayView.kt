@@ -12,8 +12,8 @@ import com.paddesk.client.ffi.PadDeskSession
 internal class CursorOverlayView(
     context: Context,
     private val session: PadDeskSession,
-    private val videoWidth: Int,
-    private val videoHeight: Int,
+    var videoWidth: Int,
+    var videoHeight: Int,
 ) : View(context), Choreographer.FrameCallback {
     var viewport = VideoViewport.EMPTY
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)

@@ -44,9 +44,13 @@ internal object ActiveSessionStore {
         val active = current ?: return@withLock
         if (expected != null && expected !== active) return@withLock
         current = null
-        mutable.value = null
-        // A switch must wait until the old display has been disconnected and released.
-        withContext(Dispatchers.IO + NonCancellable) { active.session.closeDisplay(reclaimNow) }
+        // Standby and a client switch can proceed once the old display and its
+        // listener socket have actually been released.
+        try {
+            withContext(Dispatchers.IO + NonCancellable) { active.session.closeDisplay(reclaimNow) }
+        } finally {
+            mutable.value = null
+        }
     }
 
     suspend fun checkConnection() {

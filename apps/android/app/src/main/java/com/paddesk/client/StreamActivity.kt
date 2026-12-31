@@ -3,14 +3,13 @@ package com.paddesk.client
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
-import android.graphics.Color
 import android.os.Bundle
 import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
-import android.view.TextureView
-import android.graphics.SurfaceTexture
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
@@ -30,10 +29,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -42,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -61,6 +58,7 @@ class StreamActivity : ComponentActivity() {
     private var video: StreamView? = null
     private lateinit var mapper: InputMapper
     private lateinit var display: FfiDisplayAck
+    private var expanded by mutableStateOf(false)
     private var hud by mutableStateOf(false)
     private var touchpad by mutableStateOf(false)
     private var heldShortcuts by mutableStateOf(emptySet<Int>())
@@ -77,7 +75,7 @@ class StreamActivity : ComponentActivity() {
         }
         active = entry
         val connection = entry.session
-        display = connection.negotiatedDisplay()
+        display = connection.currentDisplay()
         if (display.width.toInt() == 0 || display.height.toInt() == 0) {
             end(true, "主机返回的显示分辨率无效")
             return
@@ -95,7 +93,9 @@ class StreamActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         immersive()
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() = returnHome()
+            override fun handleOnBackPressed() {
+                if (expanded) expanded = false else returnHome()
+            }
         })
         lifecycleScope.launch {
             ActiveSessionStore.state.collect {
@@ -122,9 +122,9 @@ class StreamActivity : ComponentActivity() {
                         Column(
                             Modifier.align(Alignment.TopEnd)
                                 .windowInsetsPadding(WindowInsets.displayCutout)
-                                .padding(8.dp),
+                                .padding(12.dp),
                             horizontalAlignment = Alignment.End,
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Toolbar()
                             if (hud && resumed) Diagnostics(connection) { ActiveSessionStore.current === entry && !closed }
@@ -224,29 +224,30 @@ class StreamActivity : ComponentActivity() {
 
     @Composable
     private fun Toolbar() {
-        var expanded by remember { mutableStateOf(false) }
         androidx.compose.material3.Surface(
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-            shape = MaterialTheme.shapes.medium,
+            color = MintTokens.bgRaised,
+            shape = MintTokens.floating,
+            shadowElevation = 4.dp,
         ) {
-            Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 4.dp)) {
-                TextButton(onClick = ::returnHome) { Text("返回主页") }
-                TextButton(onClick = { end(true) }) { Text("断开") }
-                TextButton(onClick = { expanded = !expanded }) {
-                    Text(if (expanded) "收起" else "工具栏")
-                }
+            Row(
+                Modifier.horizontalScroll(rememberScrollState()).padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                MintButton("返回主页（保持连接）", ::returnHome, quiet = true)
+                MintButton("断开", { end(true) }, quiet = true, danger = true)
+                MintButton(if (expanded) "收起工具栏" else "工具栏", { expanded = !expanded }, quiet = true)
                 if (expanded) {
                     Shortcut("Esc", KeyEvent.KEYCODE_ESCAPE)
                     Shortcut("Ctrl", KeyEvent.KEYCODE_CTRL_LEFT, hold = true)
                     Shortcut("Alt", KeyEvent.KEYCODE_ALT_LEFT, hold = true)
                     Shortcut("Win", KeyEvent.KEYCODE_META_LEFT, hold = true)
                     Shortcut("Tab", KeyEvent.KEYCODE_TAB)
-                    TextButton(onClick = {
+                    MintButton(if (touchpad) "✓ 触控板" else "触控", {
                         touchpad = !touchpad
                         mapper.touchpad = touchpad
-                    }) { Text(if (touchpad) "触控板" else "触控") }
-                    TextButton(onClick = { hud = !hud }) { Text(if (hud) "隐藏 HUD" else "HUD") }
-                    TextButton(onClick = { end(false) }) { Text("断开（保留 8 秒）") }
+                    }, quiet = true, selected = touchpad)
+                    MintButton(if (hud) "✓ HUD" else "HUD", { hud = !hud }, quiet = true, selected = hud)
+                    MintButton("断开（保留 8 秒）", { end(false) }, quiet = true)
                 }
             }
         }
@@ -254,12 +255,15 @@ class StreamActivity : ComponentActivity() {
 
     @Composable
     private fun Shortcut(label: String, key: Int, hold: Boolean = false) {
-        val activate: () -> Unit = {
-            mapper.shortcut(key, hold)
-            if (hold) heldShortcuts = if (key in heldShortcuts) heldShortcuts - key else heldShortcuts + key
-        }
-        if (key in heldShortcuts) FilledTonalButton(onClick = activate) { Text(label) }
-        else TextButton(onClick = activate) { Text(label) }
+        val selected = key in heldShortcuts
+        MintButton(
+            if (selected) "✓ $label" else label,
+            {
+                mapper.shortcut(key, hold)
+                if (hold) heldShortcuts = if (selected) heldShortcuts - key else heldShortcuts + key
+            },
+            quiet = true, selected = selected,
+        )
     }
 
     companion object {
@@ -300,10 +304,11 @@ private fun Diagnostics(session: PadDeskSession, streaming: () -> Boolean) {
             it.linkLabel,
         )
         androidx.compose.material3.Surface(
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
-            shape = MaterialTheme.shapes.medium,
+            color = MintTokens.bgRaised,
+            shape = MintTokens.floating,
+            shadowElevation = 4.dp,
         ) {
-            Text(summary, Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
+            Text(summary, Modifier.padding(12.dp), style = MintTokens.caption.copy(fontFeatureSettings = "tnum"))
         }
     }
 }
@@ -311,13 +316,13 @@ private fun Diagnostics(session: PadDeskSession, streaming: () -> Boolean) {
 private class StreamView(
     context: Context,
     private val session: PadDeskSession,
-    private val display: FfiDisplayAck,
+    display: FfiDisplayAck,
     private val input: InputMapper,
     private val onError: (Exception) -> Unit,
-) : ViewGroup(context), TextureView.SurfaceTextureListener {
-    private val videoWidth = display.width.toInt()
-    private val videoHeight = display.height.toInt()
-    private val surfaceView = TextureView(context)
+) : ViewGroup(context), SurfaceHolder.Callback {
+    private var videoWidth = display.width.toInt()
+    private var videoHeight = display.height.toInt()
+    private val surfaceView = SurfaceView(context)
     private val cursor = CursorOverlayView(context, session, videoWidth, videoHeight)
     private var decoder: VideoDecoder? = null
     private var viewport = VideoViewport.EMPTY
@@ -325,10 +330,10 @@ private class StreamView(
     private var decoding = false
 
     init {
-        setBackgroundColor(Color.BLACK)
+        setBackgroundColor(MintTokens.bgCanvas.toArgb())
         addView(surfaceView)
         addView(cursor)
-        surfaceView.surfaceTextureListener = this
+        surfaceView.holder.addCallback(this)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -350,40 +355,44 @@ private class StreamView(
 
     override fun onTouchEvent(event: MotionEvent): Boolean = !closed && input.touch(event, viewport)
 
-    override fun onSurfaceTextureAvailable(texture: SurfaceTexture, width: Int, height: Int) {
-        if (decoding) startDecoder(texture)
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        if (decoding) startDecoder(holder.surface)
     }
 
-    private fun startDecoder(texture: SurfaceTexture) {
-        texture.setDefaultBufferSize(videoWidth, videoHeight)
-        val surface = Surface(texture)
-        runCatching {
-            surface.setFrameRate(display.refreshHz.toFloat(), Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE)
-        }.onFailure { Log.w("PadDesk", "Surface frame-rate vote failed", it) }
-        // A fresh decoder requests an IDR when it starts feeding. The shared worker
-        // lets the previous Activity finish its last read before this decoder starts.
-        decoder = VideoDecoder(session, display, surface, ActiveSessionStore.videoDispatcher.executor, onError)
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
+
+    override fun surfaceDestroyed(holder: SurfaceHolder) {
+        cursor.stop()
+        // The holder owns this Surface. Stop buffer access before returning it.
+        decoder?.stop()
+        decoder?.awaitCodecRelease()
+        decoder = null
+    }
+
+    private fun startDecoder(surface: Surface) {
+        decoder = VideoDecoder(session, surface, ActiveSessionStore.videoDispatcher.executor, ::applyDisplay, onError)
         cursor.start()
     }
 
-    override fun onSurfaceTextureSizeChanged(texture: SurfaceTexture, width: Int, height: Int) = Unit
-
-    override fun onSurfaceTextureUpdated(texture: SurfaceTexture) = Unit
-
-    override fun onSurfaceTextureDestroyed(texture: SurfaceTexture): Boolean {
-        cursor.stop()
-        val previous = decoder ?: return true
-        decoder = null
-        previous.stop()
-        // Retain the texture until the codec and its Surface are released off the UI thread.
-        previous.afterSurfaceReleased { texture.release() }
-        return false
+    private fun applyDisplay(applied: FfiDisplayAck) {
+        val width = applied.width.toInt()
+        val height = applied.height.toInt()
+        Log.i("PadDesk", "Display generation ${applied.generation}: $width × $height @ ${applied.refreshHz} Hz, " +
+            if (applied.isHevc) "HEVC" else "H.264")
+        if (width == videoWidth && height == videoHeight) return
+        videoWidth = width
+        videoHeight = height
+        cursor.videoWidth = width
+        cursor.videoHeight = height
+        input.updateVideoSize(width, height)
+        requestLayout()
     }
 
     fun resumeVideo() {
         if (closed || decoding) return
         decoding = true
-        if (surfaceView.isAvailable) surfaceView.surfaceTexture?.let(::startDecoder)
+        val surface = surfaceView.holder.surface
+        if (surface.isValid) startDecoder(surface)
     }
 
     fun pauseVideo() {

@@ -38,4 +38,10 @@ class PairingLinkTest {
             assertNull(query, parsePairingLink("paddesk://$address?$query"))
         }
     }
+    @Test fun rejectsAmbiguousOrMisleadingQrLinks() {
+        assertNull(parsePairingLink("paddesk://office@$address?id=$hostId"))
+        assertNull(parsePairingLink("paddesk://$address/other?id=$hostId"))
+        assertNull(parsePairingLink("paddesk://$address?id=$hostId#other"))
+        assertNull(parsePairingLink("paddesk://$address?name=First&name=Second&id=$hostId"))
+    }
 }
