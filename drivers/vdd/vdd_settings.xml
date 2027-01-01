@@ -86,7 +86,7 @@
     </edid>
 
     <iddcx>
-        <D3D12SwapChain>true</D3D12SwapChain>
+        <D3D12SwapChain>false</D3D12SwapChain>
         <VirtualI2c>false</VirtualI2c>
         <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>
     </iddcx>
@@ -154,7 +154,7 @@
         <bit_depth_management>
             <auto_select_from_color_space>false</auto_select_from_color_space>
             <force_bit_depth>8</force_bit_depth>
-            <fp16_surface_support>true</fp16_surface_support>
+            <fp16_surface_support>false</fp16_surface_support>
         </bit_depth_management>
         <color_format_extended>
             <sdr_white_level>80.0</sdr_white_level>
