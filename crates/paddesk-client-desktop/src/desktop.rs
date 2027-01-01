@@ -9,10 +9,11 @@ use std::{
 
 use anyhow::{ensure, Context, Result};
 use clap::{Parser, ValueEnum};
-use paddesk_client_core::{discover, Client, ClientConfig, Input, VideoFrame};
+use paddesk_client_core::{discover, Client, ClientCapabilities, ClientConfig, Input, VideoFrame};
+use paddesk_codec::{AccelerationPriority, CodecPolicy, CodecPreference};
 use paddesk_protocol::{
-    CodecId, DisplayConfigReq, KeyEvent, MouseEvent, Platform, QualityPreset, TouchFrame,
-    TouchPoint, VideoFlags,
+    CodecId, DisplayConfigAck, DisplayConfigReq, KeyEvent, MouseEvent, Platform, QualityPreset,
+    TouchFrame, TouchPoint, VideoFlags,
 };
 use paddesk_transport::quic::QuicAddress;
 use winit::{
@@ -25,7 +26,10 @@ use winit::{
 };
 
 use crate::{
-    decoder::{DecodedFrame, WmfHardwareDecoder},
+    decoder::{
+        probe_decoder_codecs, recoverable_input_damage, DecodedFrame, HardwareOutputIncompatible,
+        WmfHardwareDecoder,
+    },
     renderer::Renderer,
 };
 
@@ -33,6 +37,24 @@ use crate::{
 enum Codec {
     Hevc,
     H264,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Accel {
+    GpuFirst,
+    #[value(name = "cpu-hw-first")]
+    CpuHardwareFirst,
+    SoftwareOnly,
+}
+
+impl From<Accel> for AccelerationPriority {
+    fn from(value: Accel) -> Self {
+        match value {
+            Accel::GpuFirst => Self::GpuFirst,
+            Accel::CpuHardwareFirst => Self::CpuHardwareFirst,
+            Accel::SoftwareOnly => Self::SoftwareOnly,
+        }
+    }
 }
 
 #[derive(Parser)]
@@ -49,8 +71,13 @@ struct Args {
     height: u16,
     #[arg(long, default_value_t = 60)]
     hz: u16,
-    #[arg(long, value_enum, default_value = "h264")]
-    codec: Codec,
+    /// Restrict the session to this codec. By default the viewer prefers H.264.
+    #[arg(long, value_enum)]
+    codec: Option<Codec>,
+    #[arg(long, value_enum, default_value = "gpu-first")]
+    accel: Accel,
+    #[arg(long)]
+    no_auto_fallback: bool,
     #[arg(long)]
     benchmark: bool,
     #[arg(long, requires = "benchmark")]
@@ -69,11 +96,40 @@ struct Args {
 pub fn run() -> Result<()> {
     let args = Args::parse();
     ensure!(args.frames != 0, "frame count must be positive");
+    let requested_codec = args.codec.map(|codec| match codec {
+        Codec::Hevc => CodecId::Hevc,
+        Codec::H264 => CodecId::H264,
+    });
+    let policy = CodecPolicy {
+        acceleration_priority: args.accel.into(),
+        auto_fallback: !args.no_auto_fallback,
+        codec_preference: if requested_codec == Some(CodecId::Hevc) {
+            CodecPreference::AutoHevcFirst
+        } else {
+            CodecPreference::H264First
+        },
+    };
+    let supported_codecs =
+        probe_decoder_codecs(policy, (args.width, args.height), args.hz, requested_codec)?;
+    ensure!(
+        !supported_codecs.is_empty(),
+        "no local decoder for {requested_codec:?} at {}x{}@{} under {policy:?}",
+        args.width,
+        args.height,
+        args.hz
+    );
+    let capabilities = ClientCapabilities {
+        max_width: args.width,
+        max_height: args.height,
+        max_refresh_hz: args.hz,
+        supported_codecs,
+    };
+    let supported_codecs = capabilities.supported_codecs.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    let client = match runtime.block_on(connect(&args)) {
+    let client = match runtime.block_on(connect(&args, capabilities)) {
         Ok(client) => client,
         Err(error) => {
             // An OS stdin read cannot be cancelled when pairing expires.
@@ -82,7 +138,8 @@ pub fn run() -> Result<()> {
         }
     };
     let display = client.display.clone();
-    let decoder = WmfHardwareDecoder::new(&display)?;
+    check_advertised_codec(&display, &supported_codecs)?;
+    let decoder = WmfHardwareDecoder::new(&display, policy)?;
     let mut session = Session {
         meter: args
             .benchmark
@@ -90,6 +147,9 @@ pub fn run() -> Result<()> {
             .transpose()?,
         client,
         decoder,
+        policy,
+        supported_codecs,
+        decoder_revision: 0,
         display,
         display_generation: 0,
         queued: None,
@@ -149,7 +209,7 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-async fn connect(args: &Args) -> Result<Client> {
+async fn connect(args: &Args, capabilities: ClientCapabilities) -> Result<Client> {
     let address = if let Some(addr) = args.connect {
         QuicAddress {
             addr,
@@ -173,10 +233,7 @@ async fn connect(args: &Args) -> Result<Client> {
             height: args.height,
             refresh_hz: args.hz,
             orientation: 0,
-            codec: match args.codec {
-                Codec::Hevc => CodecId::Hevc,
-                Codec::H264 => CodecId::H264,
-            },
+            codec: capabilities.supported_codecs[0],
             quality_preset: QualityPreset::SharpOffice,
             target_bitrate_kbps: 12_000,
         },
@@ -185,15 +242,20 @@ async fn connect(args: &Args) -> Result<Client> {
     };
     tokio::time::timeout(
         Duration::from_secs(60),
-        Client::connect_with_async_pin(&path, config, || async {
-            tokio::task::spawn_blocking(|| {
-                eprint!("Enter the PIN displayed by the host: ");
-                let mut pin = String::new();
-                io::stdin().read_line(&mut pin)?;
-                Ok(pin)
-            })
-            .await?
-        }),
+        Client::connect_with_capabilities_and_pin_provider(
+            &path,
+            config,
+            Some(capabilities),
+            |_| async {
+                tokio::task::spawn_blocking(|| {
+                    eprint!("Enter the PIN displayed by the host: ");
+                    let mut pin = String::new();
+                    io::stdin().read_line(&mut pin)?;
+                    Ok(pin)
+                })
+                .await?
+            },
+        ),
     )
     .await
     .context("timed out connecting to host")?
@@ -237,8 +299,11 @@ fn exercise_input(client: &Client) -> Result<()> {
 struct Session {
     client: Client,
     decoder: WmfHardwareDecoder,
-    display: paddesk_protocol::DisplayConfigAck,
+    policy: CodecPolicy,
+    supported_codecs: Vec<CodecId>,
+    display: DisplayConfigAck,
     display_generation: u64,
+    decoder_revision: u64,
     meter: Option<Meter>,
     queued: Option<VideoFrame>,
     queued_at: Instant,
@@ -248,12 +313,39 @@ struct Session {
     last_pli: Option<Instant>,
 }
 
+fn check_advertised_codec(display: &DisplayConfigAck, supported_codecs: &[CodecId]) -> Result<()> {
+    ensure!(
+        supported_codecs.contains(&display.applied_codec),
+        "host selected {:?}, outside the viewer's advertised codecs {supported_codecs:?}",
+        display.applied_codec
+    );
+    Ok(())
+}
+
 impl Session {
     fn recover(&mut self) -> Result<()> {
         self.decoder.reset()?;
         self.last_accepted = None;
         self.waiting_for_idr = true;
         self.request_idr()
+    }
+
+    fn handle_decoder_error(&mut self, error: anyhow::Error) -> Result<()> {
+        if error.downcast_ref::<HardwareOutputIncompatible>().is_some() {
+            self.decoder.fallback(&self.display, error)?;
+            self.decoder_revision += 1;
+            self.queued = None;
+            self.last_accepted = None;
+            self.waiting_for_idr = true;
+            self.last_pli = None;
+            return self.request_idr();
+        }
+        if recoverable_input_damage(&error) {
+            eprintln!("decoder stream damage: {error:#}");
+            self.queued = None;
+            return self.recover();
+        }
+        Err(error)
     }
 
     fn request_idr(&mut self) -> Result<()> {
@@ -272,7 +364,9 @@ impl Session {
     fn step(&mut self) -> Result<Option<DecodedFrame>> {
         let display = self.client.display_config();
         if display.generation != self.display_generation {
-            self.decoder = WmfHardwareDecoder::new(&display.config)?;
+            check_advertised_codec(&display.config, &self.supported_codecs)?;
+            self.decoder = WmfHardwareDecoder::new(&display.config, self.policy)?;
+            self.decoder_revision += 1;
             self.display = display.config;
             self.display_generation = display.generation;
             self.queued = None;
@@ -284,8 +378,7 @@ impl Session {
         let output = match result {
             Ok(output) => output,
             Err(error) => {
-                eprintln!("decoder output: {error:#}");
-                self.recover()?;
+                self.handle_decoder_error(error.context("decode output"))?;
                 None
             }
         };
@@ -319,9 +412,7 @@ impl Session {
         }
         if let Some(id) = self.queued.as_ref().map(|frame| frame.frame.frame_id) {
             if let Err(error) = self.decoder.submit(&mut self.queued, self.waiting_for_idr) {
-                eprintln!("decoder input: {error:#}");
-                self.queued = None;
-                self.recover()?;
+                self.handle_decoder_error(error.context("decode input"))?;
             } else if self.queued.is_none() {
                 self.last_accepted = Some(id);
                 self.waiting_for_idr = false;
@@ -484,9 +575,9 @@ impl Viewer {
         let Some(window) = &self.window else {
             return Ok(false);
         };
-        let previous_generation = self.session.display_generation;
+        let previous_revision = self.session.decoder_revision;
         let output = self.session.step()?;
-        if self.session.display_generation != previous_generation {
+        if self.session.decoder_revision != previous_revision {
             self.current.take();
             if let Some(renderer) = self.renderer.take() {
                 renderer.release_swap_chain()?;

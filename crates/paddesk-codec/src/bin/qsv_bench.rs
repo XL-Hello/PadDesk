@@ -1,4 +1,8 @@
 #[cfg(windows)]
+#[path = "../gpu_pattern.rs"]
+mod gpu_pattern;
+
+#[cfg(windows)]
 mod windows_bench {
     use std::{
         error::Error,
@@ -6,113 +10,17 @@ mod windows_bench {
         time::{Duration, Instant},
     };
 
+    use crate::gpu_pattern::GpuPattern;
     use paddesk_capture::{adapters, CaptureEvent, DesktopCapture, GraphicsDevice};
     use paddesk_codec::{
         inspect_annex_b, probe_hardware_encoders, CodecId, EncodedFrame, EncoderConfig,
         GpuColorConverter, VideoEncoder, WmfHardwareEncoder,
-    };
-    use windows::{
-        core::Interface,
-        Win32::{
-            Foundation::RECT,
-            Graphics::{Direct3D11::*, Dxgi::Common::*},
-        },
     };
 
     const FRAMES: usize = 120;
     const FPS: u32 = 60;
     const TIMEOUT: Duration = Duration::from_secs(5);
     type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-    struct GpuPattern {
-        texture: ID3D11Texture2D,
-        target: ID3D11RenderTargetView,
-        context: ID3D11DeviceContext1,
-        width: i32,
-        height: i32,
-    }
-
-    impl GpuPattern {
-        fn new(graphics: &GraphicsDevice, size: (u32, u32)) -> Result<Self> {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: size.0,
-                Height: size.1,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
-                ..Default::default()
-            };
-            let mut texture = None;
-            let mut target = None;
-            // SAFETY: descriptor and destination slots are initialized and live
-            // for both calls. The render view belongs to this texture's device.
-            unsafe {
-                graphics
-                    .device()
-                    .CreateTexture2D(&desc, None, Some(&mut texture))?;
-                let texture = texture.ok_or("GPU pattern surface missing")?;
-                graphics
-                    .device()
-                    .CreateRenderTargetView(&texture, None, Some(&mut target))?;
-                Ok(Self {
-                    texture,
-                    target: target.ok_or("GPU pattern target missing")?,
-                    context: graphics.context().cast()?,
-                    width: size.0 as i32,
-                    height: size.1 as i32,
-                })
-            }
-        }
-
-        fn render(&self, frame: usize) {
-            let x = (frame as i32 * 29) % (self.width * 3 / 4);
-            let y = (frame as i32 * 31) % (self.height * 3 / 4);
-            let blocks = [
-                (
-                    [0.12, 0.65, 0.23, 1.0],
-                    RECT {
-                        left: x,
-                        top: 0,
-                        right: x + self.width / 4,
-                        bottom: self.height,
-                    },
-                ),
-                (
-                    [0.82, 0.26, 0.11, 1.0],
-                    RECT {
-                        left: 0,
-                        top: y,
-                        right: self.width,
-                        bottom: y + self.height / 4,
-                    },
-                ),
-                (
-                    [0.94, 0.94, 0.94, 1.0],
-                    RECT {
-                        left: x,
-                        top: y,
-                        right: x + self.width / 4,
-                        bottom: y + self.height / 4,
-                    },
-                ),
-            ];
-            // SAFETY: the render target and rects are valid. These GPU clears
-            // and the following VideoProcessorBlt share the protected context.
-            unsafe {
-                self.context
-                    .ClearRenderTargetView(&self.target, &[0.06, 0.08, 0.22, 1.0]);
-                for (color, rect) in blocks {
-                    self.context.ClearView(&self.target, &color, Some(&[rect]));
-                }
-            }
-        }
-    }
 
     pub fn run() -> Result<()> {
         let mut intel = None;
@@ -190,6 +98,8 @@ mod windows_bench {
             size,
             fps: FPS,
             bitrate_kbps: 30_000,
+            max_bitrate_kbps: None,
+            gop_secs: None,
         };
         let mut encoder = WmfHardwareEncoder::new(graphics.clone(), codec, config)?;
         println!(

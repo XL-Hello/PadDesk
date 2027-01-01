@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use paddesk_codec::CodecTier;
+
 struct Process(Child);
 
 impl Drop for Process {
@@ -172,8 +174,15 @@ fn hardware_loopback_cursor_input_and_grace_reclaim() {
         disconnect.elapsed() >= Duration::from_millis(700),
         "{reclaimed}"
     );
+    let hardware_encoder = reclaimed.lines().any(|line| {
+        line.starts_with("hardware encoder ")
+            || (line.starts_with("encoder ")
+                && [CodecTier::DiscreteGpu, CodecTier::IntegratedGpu]
+                    .iter()
+                    .any(|tier| line.ends_with(&format!("(H264, {})", tier.label()))))
+    });
     assert!(
-        reclaimed.contains("display attached") && reclaimed.contains("hardware encoder"),
+        reclaimed.contains("display attached") && hardware_encoder,
         "{reclaimed}"
     );
     assert!(reclaimed.contains("dry-run input events=5"), "{reclaimed}");

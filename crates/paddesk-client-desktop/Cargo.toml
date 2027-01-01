@@ -9,6 +9,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 paddesk-capture = { path = "../paddesk-capture" }
 paddesk-client-core = { path = "../paddesk-client-core" }
+paddesk-codec = { path = "../paddesk-codec" }
 paddesk-protocol = { path = "../paddesk-protocol" }
 paddesk-transport = { path = "../paddesk-transport" }
 raw-window-handle = "0.6"

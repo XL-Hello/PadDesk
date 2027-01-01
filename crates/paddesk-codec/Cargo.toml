@@ -10,6 +10,7 @@ path = "src/bin/qsv_bench.rs"
 
 [dependencies]
 paddesk-protocol = { path = "../paddesk-protocol" }
+serde.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(windows)'.dependencies]

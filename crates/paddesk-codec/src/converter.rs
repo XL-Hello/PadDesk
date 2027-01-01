@@ -38,6 +38,22 @@ impl GpuColorConverter {
         output: (u32, u32),
         fps: u32,
     ) -> Result<Self, CodecError> {
+        Self::with_usage(
+            graphics,
+            input,
+            output,
+            fps,
+            D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        )
+    }
+
+    pub(crate) fn with_usage(
+        graphics: GraphicsDevice,
+        input: (u32, u32),
+        output: (u32, u32),
+        fps: u32,
+        usage: D3D11_VIDEO_USAGE,
+    ) -> Result<Self, CodecError> {
         if input.0 == 0
             || input.1 == 0
             || !valid_nv12_size(output)
@@ -65,7 +81,7 @@ impl GpuColorConverter {
             OutputFrameRate: rate,
             OutputWidth: output.0,
             OutputHeight: output.1,
-            Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            Usage: usage,
         };
         // d3d11.h packs YCbCr_Matrix in bit 2 (1 = BT.709) and
         // Nominal_Range in bits 4–5. RGB_Range=0 is full-range RGB.

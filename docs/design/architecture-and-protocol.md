@@ -187,36 +187,60 @@ flowchart TD
 
 ---
 
-### 3.4 零拷贝色转与 Intel QSV 硬件编码（`paddesk-codec`）
+### 3.4 多平台编解码分层、零拷贝色转与自动降档（`paddesk-codec`）
 
-#### 零拷贝 GPU 数据流
+#### 1. 硬件分层与多厂商全平台覆盖
+通过 DXGI `DXGI_ADAPTER_DESC1` 与 `D3D11_FEATURE_DATA_ARCHITECTURE_INFO`（UMA 架构及独立显存判定），宿主机自动将本机编解码能力划分为三层，覆盖 Intel（QSV 核显 / Arc 独显）、AMD（APU 核显 / Radeon RX 独显）、NVIDIA（GeForce / RTX NVENC）及无硬编环境：
+
+| 档位 (`CodecTier`) | 识别判定 | 典型硬件 | 热路径特性 |
+| :--- | :--- | :--- | :--- |
+| **`DiscreteGpu`（GPU 独显硬件）** | 非软件适配器且非 UMA（独立显存 > 512 MiB 或 NVIDIA 独显） | NVIDIA RTX/GTX、AMD RX、Intel Arc 独显 | 同卡零拷贝优先；跨卡时走隔离中转 |
+| **`IntegratedGpu`（CPU 核显硬件）** | 非软件适配器且 UMA / 集成显卡 | Intel CPU QSV 核显、AMD CPU APU/VCN 核显 | 同卡零拷贝优先；低功耗不抢独显 |
+| **`CpuSoftware`（CPU 软件兜底）** | Windows 原生软件 WMF MFT（`MFT_ENUM_FLAG_SYNCMFT`，零外部 GPL 依赖） | 任意 x64 CPU（Windows 10/11 必带微软 H.264 软编；装有系统扩展时兼顾 HEVC） | 显式隔离的 Staging NV12 读回管线，绝不污染硬件零拷贝热路径 |
+
+#### 2. 全局编解码策略（`CodecPolicy`）与 1B 同卡零拷贝优先排序
+编码选择由宿主机全局策略统一驱动，主页不再暴露单设备编码选择：
+- **`acceleration_priority`（加速优先级）**：
+  - `GpuFirst`（默认，GPU 独显优先）：同卡硬件零拷贝优先 → 其余硬件按 `DiscreteGpu → IntegratedGpu` → `CpuSoftware`；
+  - `CpuHardwareFirst`（CPU 核显优先）：同卡硬件零拷贝优先 → 其余硬件按 `IntegratedGpu → DiscreteGpu` → `CpuSoftware`；
+  - `SoftwareOnly`（仅 CPU 软件）：直接使用 `CpuSoftware`。
+  - 注：在无采集适配器约束的场景（如 Windows 桌面客户端解码与合成源测试），直接按 `DiscreteGpu ↔ IntegratedGpu → CpuSoftware` 排序。
+- **`codec_preference`（编码格式偏好）**：`AutoHevcFirst`（默认：优先 HEVC，自动降档 H.264）或 `H264First`（优先 H.264）。
+- **`auto_fallback`（自动降档开关）**：默认开启；开启时沿候选链逐级初始化直至成功，关闭时仅尝试最高首选档位并明确报错。
+
+#### 3. 零拷贝 GPU 数据流与隔离软件/跨卡回退
 1. **显存色彩空间转换（BGRA → NV12）**：
    - 使用与 DXGI 捕获同一 `ID3D11Device` 创建的 `ID3D11VideoDevice` + `ID3D11VideoProcessor`。
    - 输入视图：`DXGI_FORMAT_B8G8R8A8_UNORM`（sRGB / Full Range `0–255`）。
    - 输出视图：`DXGI_FORMAT_NV12`（从 3 槽位显存纹理环形池分配），显式配置 `D3D11_VIDEO_PROCESSOR_COLOR_SPACE` 为 **BT.709**（与 HEVC/H.264 VUI 参数严格一致，杜绝办公白底灰暗或色彩偏色）。
-   - 相比 CPU 软件色转，Intel iGPU 上 `2880×1800` 单帧 `VideoProcessorBlt` 耗时仅约 **0.3–0.6 ms**。
+   - 相比 CPU 软件色转，GPU 显存内 `VideoProcessorBlt` 耗时仅约 **0.3–0.6 ms**。
 
-2. **WMF Hardware MFT（Intel QSV 优先）零拷贝配置**：
-   - 通过 `MFCreateDXGIDeviceManager` + `ResetDevice(&d3d11_device, reset_token)` 绑定 D3D11 设备，再调用 `mft.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager_ptr)`。
-   - 通过 `MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER, ...)` 优先匹配与 `VirtualDisplayHandle.adapter_luid` 一致的硬件 **HEVC** MFT，其次回退 **H.264** MFT。
-   - 编码输入包装：`MFCreateDXGISurfaceBuffer` 直接包装 NV12 `ID3D11Texture2D` 生成 `IMFSample`，调用 `ProcessInput` 零拷贝送入 Intel QSV 引擎。
+2. **多厂商 WMF MFT 渐进式协商（Capability-Driven Progressive Negotiation）**：
+   - **硬件路径**：通过 `MFCreateDXGIDeviceManager` + `ResetDevice(&d3d11_device, reset_token)` 绑定 D3D11 设备并发送 `MFT_MESSAGE_SET_D3D_MANAGER`；通过 `MFTEnum2` 按目标 `adapter_luid` 枚举对应硬件 MFT；使用 `MFCreateDXGISurfaceBuffer` 直接零拷贝提交 NV12 `ID3D11Texture2D`。
+   - **跨卡硬件兜底（隔离路径）**：仅当同卡无可用硬编且目标编码器位于另一张硬件适配器时，将采集端 NV12 经隔离中转路径（Staging NV12 上传至目标编码 GPU 显存纹理）交给目标硬件 MFT，保持同卡零拷贝热路径零改动。
+   - **CPU 软件兜底（隔离路径）**：仅在所有硬件候选不可用或用户选择 `SoftwareOnly` 时触发；使用 `D3D11_USAGE_STAGING` 双槽位读回 NV12 像素至系统内存 `IMFMediaBuffer` 交给微软原生软件 WMF MFT（`CMSH264EncoderMFT` 等），并在实时状态中显式标注已降档至 CPU 软件编码。
+   - **渐进式 `ICodecAPI` 与媒体类型协商**：
+     - 兼容 Intel QSV、NVIDIA NVENC、AMD AMF 在属性支持与调用顺序上的差异：按需在 `SetOutputType` 前/后设置 `ICodecAPI`；
+     - 仅对明确表示属性或参数不受支持的 HRESULT（如 `E_INVALIDARG`、`E_NOTIMPL`、`MF_E_UNSUPPORTED_REPRESENTATION`、`MF_E_ATTRIBUTENOTFOUND`）降级为 `tuning_warnings`，设备移除等致命错误立即传播；
+     - 码控按 `LowDelayVBR → CBR → 驱动默认` 依次尝试；媒体类型若遇 `MF_E_INVALIDMEDIATYPE` / `E_INVALIDARG`，按「完整 BT.709 + Profile → 省略 `CHROMA_SITING` → 省略 `MPEG2_PROFILE` → 基于 `GetOutputAvailableType` 模板」逐级放宽；
+     - 任一候选初始化失败即无缝切入候选链下一项。
 
-3. **Intel QSV 低延迟 `ICodecAPI` 参数基线**：
+3. **低延迟 `ICodecAPI` 参数基线（按驱动支持逐项生效）**：
 
 | ICodecAPI 属性 | 推荐值 | 工程目的 |
 | :--- | :--- | :--- |
-| `CODECAPI_AVEncCommonLowLatency` | `TRUE` | 强制开启低延迟管线，消除编码器内部多帧预读（Lookahead） |
-| `CODECAPI_AVEncMPVDefaultBPictureCount` | `0` | 彻底禁用 B 帧，保证 1 进 1 出，消除重排序延迟 |
-| `CODECAPI_AVEncCommonRateControlMode` | `eAVEncCommonRateControlMode_LowDelayVBR`（不支持时回退 `CBR`） | 抑制关键帧码率尖峰，匹配实时传输带宽 |
+| `CODECAPI_AVEncCommonLowLatency` | `TRUE` | 开启低延迟管线，消除编码器内部多帧预读（Lookahead） |
+| `CODECAPI_AVEncMPVDefaultBPictureCount` | `0` | 禁用 B 帧，保证 1 进 1 出，消除重排序延迟 |
+| `CODECAPI_AVEncCommonRateControlMode` | `eAVEncCommonRateControlMode_LowDelayVBR`（依次回退 `CBR` / 默认） | 抑制关键帧码率尖峰，匹配实时传输带宽 |
 | `CODECAPI_AVEncCommonMeanBitRate` | 动态受 ABR 控制（USB: 30–80 Mbps / LAN: 15–45 Mbps） | 兼顾 2.8K 锐度与实时流畅度 |
 | `CODECAPI_AVEncCommonMaxBitRate` | `1.5 × MeanBitRate` | 防止复杂切屏画面瞬间爆带宽导致 LAN 丢包 |
-| `CODECAPI_AVEncCommonQualityVsSpeed` | `30–50`（偏速度档） | 将 2.8K 单帧编码耗时控制在 `≤ 5 ms` |
-| `CODECAPI_AVEncMPVGOPSize` | `300`（无限/长 GOP，按需 PLI 触发 IDR） | 办公画面大部分静态，减少周期性大体积 I 帧抖动 |
+| `CODECAPI_AVEncCommonQualityVsSpeed` | `30–50`（偏速度档） | 压低单帧编码耗时 |
+| `CODECAPI_AVEncMPVGOPSize` | `300`（长 GOP，按需 PLI 触发 IDR） | 办公画面大部分静态，减少周期性大体积 I 帧抖动 |
 | `CODECAPI_AVEncVideoForceKeyFrame` | 按需置 `1`（新连接 / 丢包 PLI / 切网） | 实现毫秒级花屏自愈 |
 
 4. **办公静止帧清晰化（Static Sharp Refresh）**：
-   - 当检测到画面静止 `180ms` 后，向编码器发送 1 帧复用纹理，并短时提升编码质量（调整 `AVEncCommonQuality` 或短时提高 `MeanBitRate` 权重并标记 `FLAG_STATIC_SHARP`），随后恢复常规参数。
-   - **Annex-B 参数集注入**：解析输出 NALU，缓存最新 `VPS/SPS/PPS`；每当输出 IDR 帧时若硬件 MFT 未自带完整头，由 `paddesk-codec` 自动前置拼接，保证任意时刻客户端切入或恢复即可秒解。
+   - 当检测到画面静止 `180ms` 后，向编码器发送 1 帧复用纹理，并短时提升编码质量（调整 `MeanBitRate` 权重并标记 `FLAG_STATIC_SHARP`），随后恢复常规参数。
+   - **Annex-B 参数集注入**：解析输出 NALU，缓存最新 `VPS/SPS/PPS`；每当输出 IDR 帧时若 MFT 未自带完整头，由 `paddesk-codec` 自动前置拼接，保证任意时刻客户端切入或恢复即可秒解。
 
 ---
 
@@ -295,8 +319,10 @@ flowchart LR
    - Android App 启动后自动在后台打开 Unix 抽象域套接字 `LocalServerSocket("paddesk_usb")`；宿主机一旦通过 `nusb` 检测到 USB 设备接入，直接走内置精简 ADB 协议发起 `OPEN("localabstract:paddesk_usb")` 即可建立点对点双向高速隧道，**平板端无需额外配置 IP 或端口**。
 
 ### 4.3 Windows 桌面客户端架构（`paddesk-client-desktop`）
-- 共享 `paddesk-client-core`，使用 **Windows Media Foundation Hardware Decoder MFT（D3D11 零拷贝输出 NV12）** + **`wgpu`（或原生 D3D11 SwapChain）** 通过自定义片元着色器直接做 `NV12 → RGB (BT.709)` 渲染与本地光标纹理叠加。
-- 内置 `--benchmark` 压测模式：可输出 CSV 帧级延迟日志（`frame_id, capture_ts, recv_ts, decode_ms, present_ms, bytes`），用于 Phase 0 客观对比 PadDesk 与 spacedesk 的延迟分布。
+- 共享 `paddesk-client-core`，采用与宿主机一致的三层自动降档解码策略（支持 CLI 配置加速优先级，默认 `GPU 独显硬解 → CPU 核显硬解 → CPU 软件解码`）：
+  - **硬件路径**：优先 **Windows Media Foundation Hardware/DXVA Decoder MFT（D3D11 零拷贝输出 NV12）**，直接交由原生 D3D11 SwapChain 着色器完成 `NV12 → RGB (BT.709)` 渲染与本地光标叠加；
+  - **CPU 软件兜底路径**：当所有硬件解码器均不可用或初始化失败时，自动降级至 Windows 原生软件 WMF 解码器（系统内存 NV12 帧上传至渲染端 D3D11 NV12 纹理上屏），保证无硬解机器亦可正常观看。
+- 内置 `--benchmark` 压测模式：可输出 CSV 帧级延迟日志（`frame_id, capture_ts, recv_ts, decode_ms, present_ms, bytes`），用于客观对比延迟分布。
 
 ---
 
