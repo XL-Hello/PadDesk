@@ -3,8 +3,13 @@
 //! Async Windows host controller shared by the CLI and GUI.
 
 mod devices;
+mod diag_log;
 mod engine;
 mod video;
+
+pub use diag_log::{
+    active_log_path, configure_file_logging, default_log_path, is_file_logging_enabled, log_event,
+};
 
 use std::{
     collections::BTreeMap,
@@ -14,7 +19,12 @@ use std::{
 };
 
 use anyhow::{ensure, Context, Result};
+pub use paddesk_codec::{
+    probe_system_codec_capabilities, AccelerationPriority, AdapterEncoderInfo, CodecPolicy,
+    CodecPreference, CodecTier, SystemCodecCapabilities,
+};
 pub use paddesk_display::BackendProbeInfo;
+use paddesk_display::{DisplayLayout, RectI32, RelativePlacement};
 use paddesk_protocol::ReclaimPolicy;
 pub use paddesk_protocol::{CodecId, LinkType};
 use paddesk_transport::identity::TrustStore;
@@ -34,14 +44,69 @@ pub enum Source {
     Synthetic,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayPlacementPreference {
+    #[default]
+    Auto,
+    Right,
+    Left,
+    Above,
+    Below,
+}
+
+impl DisplayPlacementPreference {
+    fn resolve(self, remembered: Option<SavedDisplayLayout>) -> DisplayLayout {
+        use RelativePlacement::*;
+        let edge = match self {
+            Self::Auto => remembered.map_or(RightOfPrimary, |layout| layout.edge),
+            Self::Right => RightOfPrimary,
+            Self::Left => LeftOfPrimary,
+            Self::Above => AbovePrimary,
+            Self::Below => BelowPrimary,
+        };
+        DisplayLayout {
+            edge,
+            offset: remembered
+                .filter(|layout| layout.edge == edge)
+                .map_or(0, |layout| layout.offset),
+            secondary_anchor: if self == Self::Auto {
+                remembered.and_then(|layout| layout.secondary_anchor)
+            } else {
+                None
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedDisplayLayout {
+    pub edge: RelativePlacement,
+    pub offset: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secondary_anchor: Option<RectI32>,
+}
+
+impl From<DisplayLayout> for SavedDisplayLayout {
+    fn from(layout: DisplayLayout) -> Self {
+        Self {
+            edge: layout.edge,
+            offset: layout.offset,
+            secondary_anchor: layout.secondary_anchor,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HostConfig {
     pub bind: SocketAddr,
     pub enable_lan: bool,
     pub enable_usb: bool,
     pub backend: Backend,
+    pub display_placement: DisplayPlacementPreference,
     pub source: Source,
     pub codec: CodecId,
+    pub codec_policy: CodecPolicy,
     pub width: u16,
     pub height: u16,
     pub hz: u16,
@@ -63,8 +128,10 @@ impl Default for HostConfig {
             enable_lan: true,
             enable_usb: true,
             backend: Backend::Vdd,
+            display_placement: DisplayPlacementPreference::Auto,
             source: Source::Desktop,
-            codec: CodecId::H264,
+            codec: default_codec(),
+            codec_policy: CodecPolicy::default(),
             width: 1920,
             height: 1200,
             hz: 60,
@@ -78,16 +145,33 @@ impl Default for HostConfig {
     }
 }
 
+impl HostConfig {
+    pub fn state_directory(&self) -> PathBuf {
+        self.state_dir.clone().unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()))
+                .join("PadDesk/host")
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayPreset {
     pub width: u16,
     pub height: u16,
     pub hz: u16,
+    #[serde(default = "default_codec")]
     pub codec: CodecId,
     pub target_bitrate_kbps: u32,
 }
 
+fn default_codec() -> CodecId {
+    CodecId::H264
+}
+
 pub const DEFAULT_TARGET_BITRATE_KBPS: u32 = 12_000;
+/// Leaves headroom on a USB 2.0 link measured at about 245 Mbps over ADB.
+pub const USB2_MAX_BITRATE_KBPS: u32 = 100_000;
+pub const MAX_TARGET_BITRATE_KBPS: u32 = (u32::MAX / 3 * 2) / 1000;
 
 impl From<&HostConfig> for DisplayPreset {
     fn from(config: &HostConfig) -> Self {
@@ -118,9 +202,9 @@ impl DisplayPreset {
 }
 
 fn validate_bitrate(kbps: u32) -> Result<()> {
-    // WMF's mean bitrate attribute is an unsigned 32-bit value in bits/sec.
+    // Match paddesk-codec's WMF bitrate ceiling (including 1.5x StaticSharp headroom).
     ensure!(
-        (1..=u32::MAX / 1000).contains(&kbps),
+        (1..=MAX_TARGET_BITRATE_KBPS).contains(&kbps),
         "invalid encoder bitrate"
     );
     Ok(())
@@ -136,6 +220,18 @@ pub struct PairingRequest {
     pub outbound: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveEncoderInfo {
+    pub name: String,
+    pub codec: CodecId,
+    pub tier: CodecTier,
+    pub adapter_name: Option<String>,
+    pub zero_copy: bool,
+    pub rate_control: String,
+    pub tuning_warnings: Vec<String>,
+    pub fallback_notes: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectedClient {
     pub device_id: DeviceId,
@@ -146,9 +242,18 @@ pub struct ConnectedClient {
     pub height: u16,
     pub hz: u16,
     pub codec: CodecId,
+    pub encoder: Option<ActiveEncoderInfo>,
     pub rx_fps_x10: u16,
+    pub tx_fps_x10: u16,
     pub rtt_us: u32,
     pub bitrate_kbps: u32,
+    pub target_bitrate_kbps: u32,
+    pub abr_bitrate_kbps: u32,
+    pub tx_bitrate_kbps: u32,
+    pub encode_p50_us: u32,
+    pub decode_avg_us: u32,
+    pub loss_permille: u16,
+    pub queue_depth: u8,
     capabilities: paddesk_client_core::ClientCapabilities,
     address: Option<String>,
 }
@@ -172,6 +277,7 @@ pub struct DiscoveredDevice {
 #[derive(Debug, Clone)]
 pub struct HostSnapshot {
     pub running: bool,
+    pub display_placement: DisplayPlacementPreference,
     pub host_id: DeviceId,
     pub host_name: String,
     pub local_ipv4_addresses: Vec<Ipv4Addr>,
@@ -181,6 +287,8 @@ pub struct HostSnapshot {
     pub connected_client: Option<ConnectedClient>,
     pub usb_devices: Vec<UsbAndroidDevice>,
     pub discovered_devices: Vec<DiscoveredDevice>,
+    pub codec_policy: CodecPolicy,
+    pub codec_capabilities: SystemCodecCapabilities,
     pub available_encoders: Vec<CodecId>,
     pub device_presets: BTreeMap<String, DisplayPreset>,
     pub pairing_request: Option<PairingRequest>,
@@ -198,6 +306,7 @@ pub type HostEventRx = watch::Receiver<HostSnapshot>;
 pub struct HostController {
     state: Arc<Shared>,
     commands: mpsc::Sender<Command>,
+    placements: mpsc::Sender<PlacementCommand>,
     events: HostEventRx,
 }
 
@@ -229,6 +338,15 @@ struct LiveCommand {
     reply: CommandReply,
 }
 
+struct PlacementCommand {
+    preference: DisplayPlacementPreference,
+    reply: CommandReply,
+}
+
+pub use devices::{
+    load_app_settings, load_codec_policy, load_file_logging_enabled, save_codec_policy,
+    save_display_placement, save_file_logging_enabled, AppSettings,
+};
 pub use engine::probe_available_codecs;
 
 pub async fn start_host(config: HostConfig) -> Result<(HostController, HostEventRx)> {
@@ -238,6 +356,21 @@ pub async fn start_host(config: HostConfig) -> Result<(HostController, HostEvent
 impl HostController {
     pub fn snapshot(&self) -> HostSnapshot {
         self.events.borrow().clone()
+    }
+
+    pub async fn set_display_placement(
+        &self,
+        preference: DisplayPlacementPreference,
+    ) -> Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.placements
+            .send(PlacementCommand { preference, reply })
+            .await
+            .context("host stopped")?;
+        result
+            .await
+            .context("host stopped before applying display placement")?
+            .map_err(anyhow::Error::msg)
     }
 
     pub fn approve_pairing(&self, request_id: u64, accept: bool) -> Result<()> {
@@ -276,6 +409,16 @@ impl HostController {
     pub async fn connect_device(&self, device_key: String, preset: DisplayPreset) -> Result<()> {
         preset.validate()?;
         let target = self.state.devices.lock().unwrap().target(&device_key)?;
+        {
+            let snapshot = self.events.borrow();
+            if let Some(device) = snapshot
+                .discovered_devices
+                .iter()
+                .find(|device| device.device_id == device_key && device.max_width != 0)
+            {
+                engine::common_codec(&snapshot.available_encoders, &device.supported_codecs)?;
+            }
+        }
         self.command(Action::Connect(target, preset)).await
     }
 

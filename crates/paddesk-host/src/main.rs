@@ -1,11 +1,29 @@
 #[cfg(windows)]
-use paddesk_host::{start_host, Backend, CodecId, HostConfig, Source};
+use paddesk_host::{
+    load_app_settings, start_host, AccelerationPriority, Backend, CodecPolicy, CodecPreference,
+    HostConfig, Source,
+};
 
 #[cfg(windows)]
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum Codec {
     Hevc,
     H264,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum Accel {
+    GpuFirst,
+    CpuHwFirst,
+    SoftwareOnly,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum Preference {
+    AutoHevcFirst,
+    H264First,
 }
 
 #[cfg(windows)]
@@ -17,8 +35,15 @@ struct Args {
     backend: Backend,
     #[arg(long, value_enum, default_value = "desktop")]
     source: Source,
-    #[arg(long, value_enum, default_value = "h264")]
-    codec: Codec,
+    /// Legacy codec preference. --codec-preference takes precedence.
+    #[arg(long, value_enum)]
+    codec: Option<Codec>,
+    #[arg(long, value_enum, default_value = "gpu-first")]
+    accel: Accel,
+    #[arg(long, value_enum)]
+    codec_preference: Option<Preference>,
+    #[arg(long)]
+    no_auto_fallback: bool,
     #[arg(long, default_value_t = 1920)]
     width: u16,
     #[arg(long, default_value_t = 1200)]
@@ -48,17 +73,30 @@ async fn main() -> anyhow::Result<()> {
     use std::io::Write;
 
     let args = Args::parse();
+    let codec_policy = CodecPolicy {
+        acceleration_priority: match args.accel {
+            Accel::GpuFirst => AccelerationPriority::GpuFirst,
+            Accel::CpuHwFirst => AccelerationPriority::CpuHardwareFirst,
+            Accel::SoftwareOnly => AccelerationPriority::SoftwareOnly,
+        },
+        codec_preference: match (args.codec_preference, args.codec) {
+            (Some(Preference::H264First), _) | (None, Some(Codec::H264)) => {
+                CodecPreference::H264First
+            }
+            _ => CodecPreference::AutoHevcFirst,
+        },
+        auto_fallback: !args.no_auto_fallback,
+    };
     let (pairing, mut pins) = tokio::sync::mpsc::channel(8);
-    let (host, mut events) = start_host(HostConfig {
+    let mut config = HostConfig {
         bind: args.bind,
         enable_lan: !args.no_lan,
         enable_usb: !args.no_usb,
         backend: args.backend,
+        display_placement: Default::default(),
         source: args.source,
-        codec: match args.codec {
-            Codec::Hevc => CodecId::Hevc,
-            Codec::H264 => CodecId::H264,
-        },
+        codec: codec_policy.codec_preference.codecs()[0],
+        codec_policy,
         width: args.width,
         height: args.height,
         hz: args.hz,
@@ -68,8 +106,10 @@ async fn main() -> anyhow::Result<()> {
         state_dir: args.state_dir,
         require_pairing_approval: false,
         pairing_requests: Some(pairing),
-    })
-    .await?;
+    };
+    config.display_placement =
+        load_app_settings(&config.state_directory().join("app_settings.toml")).display_placement;
+    let (host, mut events) = start_host(config).await?;
     if let Some(port) = host.snapshot().listen_port {
         println!(
             "listening {}",

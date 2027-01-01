@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    future::Future,
     io::Write,
     net::IpAddr,
     path::PathBuf,
@@ -11,11 +12,12 @@ use std::{
 use anyhow::{bail, ensure, Context, Result};
 use crossbeam_channel as channel;
 use paddesk_client_core::ClientCapabilities;
+use paddesk_codec::EncoderConfig;
 use paddesk_display::*;
 use paddesk_input::{MouseKeyboardInjector, TouchInjector};
 use paddesk_protocol::*;
 use paddesk_transport::{
-    abr::{AbrController, AbrLink},
+    abr::{AbrController, AbrLink, AbrSettings},
     adb::{connect_usb_android, discover_usb_android_devices},
     discovery::{Advertisement, BroadcastAdvertiser, MdnsAdvertiser},
     identity::{discovery_id, DeviceId, Identity, TrustStore},
@@ -35,10 +37,12 @@ use windows::Win32::{
 
 use crate::{
     devices::{self, Target},
-    validate_bitrate,
+    diag_error, diag_info, diag_warn, probe_system_codec_capabilities, validate_bitrate,
     video::{CaptureState, Clock, Video},
-    Action, Backend, Command, CommandReply, ConnectedClient, DisplayPreset, HostConfig,
-    HostController, HostEventRx, HostSnapshot, LiveCommand, PairingRequest, Shared, Source,
+    Action, ActiveEncoderInfo, Backend, CodecPolicy, Command, CommandReply, ConnectedClient,
+    DisplayPlacementPreference, DisplayPreset, HostConfig, HostController, HostEventRx,
+    HostSnapshot, LiveCommand, PairingRequest, PlacementCommand, SavedDisplayLayout, Shared,
+    Source, SystemCodecCapabilities, USB2_MAX_BITRATE_KBPS,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -50,7 +54,50 @@ struct Peer {
 struct Display {
     backend: Box<dyn VirtualDisplayBackend>,
     active: Option<(Peer, VirtualDisplayHandle, DisplayModeSpec)>,
-    video: Option<(DisplayConfigReq, Video)>,
+    video: Option<DisplayVideo>,
+    placement: PlacementState,
+}
+
+struct PlacementState {
+    path: PathBuf,
+    preference: DisplayPlacementPreference,
+    remembered: Option<SavedDisplayLayout>,
+}
+
+impl PlacementState {
+    fn load(path: PathBuf, preference: DisplayPlacementPreference) -> Self {
+        Self {
+            remembered: devices::load_app_settings(&path).remembered_display_layout,
+            path,
+            preference,
+        }
+    }
+
+    fn remember(&mut self, backend: &dyn VirtualDisplayBackend, handle: &VirtualDisplayHandle) {
+        let result = (|| {
+            let layout = backend
+                .current_layout(handle)?
+                .map(SavedDisplayLayout::from);
+            if let Some(layout) = layout.filter(|layout| Some(*layout) != self.remembered) {
+                devices::update_app_settings(&self.path, |settings| {
+                    settings.remembered_display_layout = Some(layout);
+                })?;
+                self.remembered = Some(layout);
+            }
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(error) = result {
+            diag_warn!("display", "could not remember display placement: {error:#}");
+        }
+    }
+}
+
+struct DisplayVideo {
+    request: DisplayConfigReq,
+    client_codecs: Vec<CodecId>,
+    max_bitrate_kbps: Option<u32>,
+    gop_secs: Option<u32>,
+    worker: Video,
 }
 
 impl Display {
@@ -60,25 +107,81 @@ impl Display {
                 ensure!(*owner == peer, "display reserved for the previous peer");
                 if *current != mode {
                     self.video.take();
-                    *handle = self.backend.reconfigure(handle, &mode)?;
+                    let preference = self.placement.preference;
+                    let layout = (preference != DisplayPlacementPreference::Auto)
+                        .then(|| preference.resolve(self.placement.remembered));
+                    *handle = self.backend.reconfigure_layout(handle, &mode, layout)?;
                     *current = mode;
+                } else {
+                    *handle = self.backend.refresh_handle(handle)?;
                 }
                 println!("display resumed");
             }
             None => {
-                let handle = self
-                    .backend
-                    .attach_and_configure(&mode, RelativePlacement::RightOfPrimary)?;
+                let handle = self.backend.attach_and_configure_layout(
+                    &mode,
+                    self.placement.preference.resolve(self.placement.remembered),
+                )?;
                 println!("display attached {}", handle.backend_id);
                 self.active = Some((peer, handle, mode));
             }
         }
-        Ok(&self.active.as_ref().unwrap().1)
+        let handle = &self.active.as_ref().unwrap().1;
+        self.placement.remember(self.backend.as_ref(), handle);
+        Ok(handle)
+    }
+
+    fn set_placement(&mut self, preference: DisplayPlacementPreference) -> Result<()> {
+        let mut remembered = None;
+        let mut rollback = None;
+        let applied = (|| -> Result<()> {
+            if let Some((_, handle, mode)) = &mut self.active {
+                if let Some(current) = self.backend.current_layout(handle)? {
+                    if preference == DisplayPlacementPreference::Auto {
+                        remembered = Some(current.into());
+                    } else {
+                        let layout = preference.resolve(self.placement.remembered);
+                        *handle = self
+                            .backend
+                            .reconfigure_layout(handle, mode, Some(layout))?;
+                        rollback = Some(current);
+                        // Remember the actual alignment applied by CCD.
+                        remembered = Some(
+                            self.backend
+                                .current_layout(handle)?
+                                .unwrap_or(layout)
+                                .into(),
+                        );
+                    }
+                }
+            }
+            devices::update_app_settings(&self.placement.path, |settings| {
+                settings.display_placement = preference;
+                if let Some(layout) = remembered {
+                    settings.remembered_display_layout = Some(layout);
+                }
+            })
+        })();
+        if let Err(error) = applied {
+            if let (Some(layout), Some((_, handle, mode))) = (rollback, &mut self.active) {
+                *handle = self
+                    .backend
+                    .reconfigure_layout(handle, mode, Some(layout))
+                    .map_err(|restore| {
+                        anyhow::anyhow!("{error:#}; restoring display placement: {restore}")
+                    })?;
+            }
+            return Err(error);
+        }
+        self.placement.preference = preference;
+        self.placement.remembered = remembered.or(self.placement.remembered);
+        Ok(())
     }
 
     fn reclaim(&mut self) -> Result<()> {
         if let Some((_, handle, _)) = &self.active {
             self.video.take();
+            self.placement.remember(self.backend.as_ref(), handle);
             self.backend.detach_and_reclaim(handle)?;
             self.active.take();
             println!("display reclaimed");
@@ -143,19 +246,15 @@ impl VirtualDisplayBackend for SyntheticMirror {
     }
 }
 
+fn probe_codecs() -> SystemCodecCapabilities {
+    probe_system_codec_capabilities().unwrap_or_else(|error| {
+        eprintln!("probing system codec capabilities: {error}");
+        SystemCodecCapabilities::default()
+    })
+}
+
 pub fn probe_available_codecs() -> Vec<CodecId> {
-    [CodecId::Hevc, CodecId::H264]
-        .into_iter()
-        .filter(
-            |&codec| match paddesk_codec::probe_hardware_encoders(None, codec) {
-                Ok(encoders) => !encoders.is_empty(),
-                Err(error) => {
-                    eprintln!("probing {codec:?} hardware encoders: {error}");
-                    false
-                }
-            },
-        )
-        .collect()
+    probe_codecs().available_codecs(CodecPolicy::default())
 }
 
 fn codec_cap(codec: CodecId) -> CodecCap {
@@ -167,16 +266,15 @@ fn codec_cap(codec: CodecId) -> CodecCap {
 
 pub async fn start(config: HostConfig) -> Result<(HostController, HostEventRx)> {
     let preset = DisplayPreset::from(&config);
-    let available_encoders = tokio::task::spawn_blocking(probe_available_codecs).await?;
     preset.validate()?;
+    let codec_capabilities = tokio::task::spawn_blocking(probe_codecs).await?;
+    let codec_policy = config.codec_policy;
+    let available_encoders = codec_capabilities.available_codecs(codec_policy);
     // SAFETY: installs process DPI awareness before creating Win32 input or display resources.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let path = config.state_dir.clone().unwrap_or_else(|| {
-        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into()))
-            .join("PadDesk/host")
-    });
+    let path = config.state_directory();
     std::fs::create_dir_all(&path)?;
     let identity = Arc::new(Identity::load_or_create(path.join("identity.toml"))?);
     let trust = TrustStore::new(path.join("trusted_devices.toml"));
@@ -252,6 +350,7 @@ pub async fn start(config: HostConfig) -> Result<(HostController, HostEventRx)> 
         backend,
         active: None,
         video: None,
+        placement: PlacementState::load(path.join("app_settings.toml"), config.display_placement),
     };
     display.backend.cleanup_orphans()?;
     let clock = Clock::new()?;
@@ -259,6 +358,7 @@ pub async fn start(config: HostConfig) -> Result<(HostController, HostEventRx)> 
     let device_presets = devices::load_presets(&preset_path)?;
     let (snapshot, events) = watch::channel(HostSnapshot {
         running: true,
+        display_placement: config.display_placement,
         host_id: identity.device_id(),
         host_name: name,
         local_ipv4_addresses,
@@ -268,6 +368,8 @@ pub async fn start(config: HostConfig) -> Result<(HostController, HostEventRx)> 
         connected_client: None,
         usb_devices: Vec::new(),
         discovered_devices: Vec::new(),
+        codec_policy,
+        codec_capabilities,
         available_encoders: available_encoders.clone(),
         device_presets,
         pairing_request: None,
@@ -286,9 +388,11 @@ pub async fn start(config: HostConfig) -> Result<(HostController, HostEventRx)> 
         live: Mutex::new(None),
     });
     let (commands, mut requests) = mpsc::channel(8);
+    let (placements, mut placement_requests) = mpsc::channel(8);
     let controller = HostController {
         state: state.clone(),
         commands,
+        placements,
         events: events.clone(),
     };
     let host = Engine {
@@ -323,7 +427,7 @@ pub async fn start(config: HostConfig) -> Result<(HostController, HostEventRx)> 
             std::future::pending::<()>().await;
         };
         let result = tokio::select! {
-            result = host.serve(&mut requests, &mut display) => result,
+            result = host.serve(&mut requests, &mut placement_requests, &mut display) => result,
             _ = announce => unreachable!("discovery lifetime is bound to host"),
             _ = usb => unreachable!("USB discovery lifetime is bound to host"),
             _ = lan => unreachable!("LAN discovery lifetime is bound to host"),
@@ -507,6 +611,7 @@ impl Engine {
     async fn serve(
         &self,
         commands: &mut mpsc::Receiver<Command>,
+        placements: &mut mpsc::Receiver<PlacementCommand>,
         display: &mut Display,
     ) -> Result<()> {
         let mut grace = None;
@@ -514,7 +619,8 @@ impl Engine {
         let mut selection = None;
         loop {
             let next = {
-                let operation = self.serve_next(display, &mut input, grace, selection.take());
+                let operation =
+                    self.serve_next(display, &mut input, grace, selection.take(), placements);
                 tokio::select! {
                     biased;
                     command = commands.recv() => Err(command),
@@ -537,11 +643,22 @@ impl Engine {
                 Err(Some(Command {
                     action: Action::Disconnect(policy),
                     reply,
-                })) => (Some(policy), Some(reply)),
+                })) => {
+                    diag_info!(
+                        "session",
+                        "host requested disconnect reclaim_policy={policy:?}"
+                    );
+                    (Some(policy), Some(reply))
+                }
                 Err(Some(Command {
                     action: Action::Connect(target, preset),
                     reply,
                 })) => {
+                    diag_info!(
+                        "session",
+                        "switching client reclaim_policy={:?}",
+                        ReclaimPolicy::ReclaimNow
+                    );
                     selection = Some(Selection {
                         target,
                         preset,
@@ -549,11 +666,14 @@ impl Engine {
                     });
                     (Some(ReclaimPolicy::ReclaimNow), None)
                 }
-                Err(_) => break,
+                Err(_) => {
+                    diag_info!("session", "host shutting down reclaim_policy=ReclaimNow");
+                    break;
+                }
             };
             let Some(policy) = policy else { continue };
-            if let Some((_, video)) = &display.video {
-                video.pause();
+            if let Some(video) = &display.video {
+                video.worker.pause();
             }
             let result = if policy == ReclaimPolicy::ReclaimNow || display.active.is_none() {
                 grace = None;
@@ -581,9 +701,18 @@ impl Engine {
         input: &mut Option<InputWorker>,
         grace: Option<Instant>,
         selection: Option<Selection>,
+        placements: &mut mpsc::Receiver<PlacementCommand>,
     ) -> Result<Option<ReclaimPolicy>> {
+        let reserved = display.active.as_ref().map(|(peer, _, _)| peer.clone());
         let (incoming, chosen, pending) = if let Some(selection) = selection {
-            let dial = time::timeout(Duration::from_secs(15), self.dial(&selection.target)).await;
+            let dial = self
+                .wait_with_placement(
+                    time::timeout(Duration::from_secs(15), self.dial(&selection.target)),
+                    display,
+                    input,
+                    placements,
+                )
+                .await?;
             let incoming = match dial.context("dial timed out").and_then(|result| result) {
                 Ok(incoming) => incoming,
                 Err(error) => {
@@ -597,26 +726,35 @@ impl Engine {
                 Some((selection.target.key(), selection.reply, selection.preset)),
             )
         } else {
-            let reserved = display.active.as_ref().map(|(peer, _, _)| peer);
             let accept = async {
                 tokio::select! {
                     incoming = self.accept_lan() => incoming,
-                    incoming = self.accept_usb(reserved) => Ok(incoming),
+                    incoming = self.accept_usb(reserved.as_ref()) => Ok(incoming),
                 }
             };
+            let accept = self.wait_with_placement(accept, display, input, placements);
             let incoming = if let Some(deadline) = grace {
                 match time::timeout_at(deadline, accept).await {
-                    Ok(incoming) => incoming?,
+                    Ok(incoming) => incoming??,
                     Err(_) => return Ok(Some(ReclaimPolicy::ReclaimNow)),
                 }
             } else {
-                accept.await?
+                accept.await??
             };
             (incoming, None, None)
         };
         let deadline = grace.unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
-        let negotiation = time::timeout_at(deadline, self.negotiate(&incoming, display, chosen))
-            .await
+        let negotiation = self
+            .wait_with_placement(
+                time::timeout_at(
+                    deadline,
+                    self.negotiate(&incoming, reserved.as_ref(), chosen),
+                ),
+                display,
+                input,
+                placements,
+            )
+            .await?
             .context("session negotiation timed out")
             .and_then(|result| result);
         let negotiated = match negotiation {
@@ -630,9 +768,69 @@ impl Engine {
                 return Ok(None);
             }
         };
-        self.stream(display, input, &incoming, negotiated, pending)
+        self.stream(display, input, &incoming, negotiated, pending, placements)
             .await
             .map(Some)
+    }
+
+    async fn wait_with_placement<T>(
+        &self,
+        operation: impl Future<Output = T>,
+        display: &mut Display,
+        input: &mut Option<InputWorker>,
+        placements: &mut mpsc::Receiver<PlacementCommand>,
+    ) -> Result<T> {
+        tokio::pin!(operation);
+        loop {
+            tokio::select! {
+                result = &mut operation => return Ok(result),
+                Some(command) = placements.recv() => self.apply_placement(display, input, command)?,
+            }
+        }
+    }
+
+    fn apply_placement(
+        &self,
+        display: &mut Display,
+        input: &mut Option<InputWorker>,
+        command: PlacementCommand,
+    ) -> Result<()> {
+        let relocating = self.config.backend == Backend::Vdd
+            && display.active.is_some()
+            && command.preference != DisplayPlacementPreference::Auto;
+        if relocating {
+            if let Some(worker) = input.take() {
+                if let Err(error) = worker.finish().release {
+                    let result = Err(error).context("releasing input before moving the display");
+                    respond(command.reply, &result);
+                    return result;
+                }
+            }
+        }
+        let result = display.set_placement(command.preference);
+        if relocating {
+            if let Some((_, handle, _)) = &mut display.active {
+                // Also use live bounds if CCD had to restore the previous topology.
+                let bounds = if result.is_ok() {
+                    Some(handle.virtual_bounds)
+                } else {
+                    display.backend.refresh_handle(handle).ok().map(|live| {
+                        *handle = live;
+                        handle.virtual_bounds
+                    })
+                };
+                if let Some(video) = &display.video {
+                    video.worker.refresh_capture_position(bounds);
+                }
+            }
+        }
+        if result.is_ok() {
+            self.state.snapshot.send_modify(|state| {
+                state.display_placement = command.preference;
+            });
+        }
+        respond(command.reply, &result);
+        Ok(())
     }
 }
 
@@ -680,7 +878,7 @@ impl Engine {
     async fn negotiate(
         &self,
         incoming: &Incoming,
-        display: &Display,
+        reserved: Option<&Peer>,
         chosen: Option<DisplayPreset>,
     ) -> Result<Negotiated> {
         let session = &incoming.session;
@@ -697,10 +895,7 @@ impl Engine {
             usb_serial: incoming.usb_serial.clone(),
         };
         ensure!(
-            display
-                .active
-                .as_ref()
-                .is_none_or(|(owner, _, _)| *owner == peer),
+            reserved.is_none_or(|owner| *owner == peer),
             "host is within reconnect grace period"
         );
         let caps = ClientCapabilities::from_hello(&hello);
@@ -720,6 +915,7 @@ impl Engine {
                 "USB standby is waiting for device selection"
             );
         }
+        let codec = common_codec(&self.available_encoders, &caps.supported_codecs)?;
         let sender = session.sender();
         let lan = session.lan();
         let outbound = lan.is_some() && chosen.is_some();
@@ -764,7 +960,9 @@ impl Engine {
                         .map(codec_cap)
                         .collect(),
                     vdd_available: self.config.backend == Backend::Vdd
-                        && display.backend.probe().is_ok_and(|probe| probe.available),
+                        && VddBackend::default()
+                            .probe()
+                            .is_ok_and(|probe| probe.available),
                 }),
                 flags,
             )
@@ -837,11 +1035,13 @@ impl Engine {
                 .get(&key)
                 .copied()
         });
-        let offer = if let Some(preset) = explicit_preset {
+        let mut offer = if let Some(preset) = explicit_preset {
             selected_mode(preset, &caps, &self.available_encoders)?
         } else {
             requested.context("standby client needs a selected preset")?
         };
+        // A legacy request supplies display parameters. The codec strategy is global.
+        offer.codec = codec;
         Ok(Negotiated {
             peer,
             name: hello.device_name,
@@ -852,16 +1052,20 @@ impl Engine {
     }
 }
 
+pub(crate) fn common_codec(host: &[CodecId], client: &[CodecId]) -> Result<CodecId> {
+    host.iter()
+        .copied()
+        .find(|codec| client.contains(codec))
+        .context("host codec policy and client have no codec in common")
+}
+
 fn selected_mode(
     preset: DisplayPreset,
     caps: &ClientCapabilities,
     encoders: &[CodecId],
 ) -> Result<DisplayConfigReq> {
     preset.validate()?;
-    let codec = [preset.codec, CodecId::Hevc, CodecId::H264]
-        .into_iter()
-        .find(|codec| encoders.contains(codec) && caps.supported_codecs.contains(codec))
-        .context("host and client have no hardware codec in common")?;
+    let codec = common_codec(encoders, &caps.supported_codecs)?;
     let width = preset.width.min(caps.max_width) & !1;
     let height = preset.height.min(caps.max_height).min(width) & !1;
     Ok(DisplayConfigReq {
@@ -875,19 +1079,7 @@ fn selected_mode(
     })
 }
 
-fn validate_mode(
-    encoders: &[CodecId],
-    caps: &ClientCapabilities,
-    mode: &DisplayConfigReq,
-) -> Result<DisplayModeSpec> {
-    ensure!(
-        encoders.contains(&mode.codec),
-        "requested codec has no host hardware encoder"
-    );
-    ensure!(
-        caps.supported_codecs.contains(&mode.codec),
-        "client does not support the requested codec"
-    );
+fn validate_mode(caps: &ClientCapabilities, mode: &DisplayConfigReq) -> Result<DisplayModeSpec> {
     ensure!(
         (16..=3840.min(caps.max_width)).contains(&mode.width)
             && mode.width.is_multiple_of(2)
@@ -928,19 +1120,23 @@ impl Drop for LiveStatus<'_> {
 }
 
 enum StreamEvent {
-    End(Result<ReclaimPolicy>),
+    End(&'static str, Result<ReclaimPolicy>),
     Reconfigure(LiveCommand),
+    Placement(PlacementCommand),
 }
 
-fn display_ack(mode: &DisplayConfigReq, result: &Result<()>) -> ControlMessage<'static> {
+fn display_ack(
+    mode: &DisplayConfigReq,
+    result: std::result::Result<&ActiveEncoderInfo, &anyhow::Error>,
+) -> ControlMessage<'static> {
     ControlMessage::DisplayConfigAck(DisplayConfigAck {
         ok: result.is_ok(),
         applied_w: mode.width,
         applied_h: mode.height,
         applied_hz: mode.refresh_hz,
-        applied_codec: mode.codec,
+        applied_codec: result.map_or(mode.codec, |encoder| encoder.codec),
         color_range: ColorRange::Limited,
-        error_msg: result.as_ref().err().map(|error| format!("{error:#}")),
+        error_msg: result.err().map(|error| format!("{error:#}")),
     })
 }
 
@@ -950,35 +1146,64 @@ impl Engine {
         display: &mut Display,
         peer: Peer,
         mode: &DisplayConfigReq,
-        spec: DisplayModeSpec,
-        abr: &AbrController,
+        caps: &ClientCapabilities,
+        network: (AbrSettings, Option<u32>, Option<u32>),
         frame_start: u32,
-    ) -> Result<Option<InputWorker>> {
+    ) -> Result<(Option<InputWorker>, ActiveEncoderInfo)> {
+        let (settings, max_bitrate_kbps, gop_secs) = network;
+        let spec = validate_mode(caps, mode)?;
         let handle = display.attach(peer, spec)?.clone();
-        if let Some((_, video)) = display
-            .video
-            .as_ref()
-            .filter(|(current, video)| current == mode && video.is_alive())
-        {
-            video.set_network(abr.settings());
-            video.resume();
+        let (video, encoder) = if let Some(cached) = display.video.as_ref().filter(|cached| {
+            &cached.request == mode
+                && cached.client_codecs == caps.supported_codecs
+                && cached.max_bitrate_kbps == max_bitrate_kbps
+                && cached.gop_secs == gop_secs
+                && cached.worker.is_alive()
+        }) {
+            let info = cached
+                .worker
+                .encoder_info
+                .borrow()
+                .clone()
+                .context("active encoder unavailable")?;
+            cached.worker.set_network(settings);
+            cached
+                .worker
+                .refresh_capture_position(Some(handle.virtual_bounds));
+            cached.worker.resume();
+            (&cached.worker, info)
         } else {
             display.video.take();
-            let (video, ready) = Video::start(
+            let config = EncoderConfig {
+                size: (mode.width.into(), mode.height.into()),
+                fps: mode.refresh_hz.into(),
+                bitrate_kbps: settings.bitrate_kbps,
+                max_bitrate_kbps,
+                gop_secs,
+            };
+            let (worker, ready) = Video::start(
                 self.config.source,
                 handle,
-                mode,
+                config,
                 self.clock,
-                abr.settings().bitrate_kbps,
                 frame_start,
+                self.config.codec_policy,
+                caps.supported_codecs.clone(),
             )?;
-            video.set_network(abr.settings());
-            display.video = Some((mode.clone(), video));
-            time::timeout(Duration::from_secs(10), ready)
+            display.video = Some(DisplayVideo {
+                request: mode.clone(),
+                client_codecs: caps.supported_codecs.clone(),
+                max_bitrate_kbps,
+                gop_secs,
+                worker,
+            });
+            let info = time::timeout(Duration::from_secs(10), ready)
                 .await?
                 .context("video thread stopped during initialization")??;
-        }
-        let (_, video) = display.video.as_ref().context("video worker unavailable")?;
+            let video = &display.video.as_ref().unwrap().worker;
+            video.set_network(settings);
+            (video, info)
+        };
         let mut capture = video.capture_state.clone();
         let state = *capture.borrow_and_update();
         if let CaptureState::Ready(bounds) = state {
@@ -986,9 +1211,9 @@ impl Engine {
             (&mut input.ready)
                 .await
                 .context("input thread stopped during initialization")?;
-            Ok(Some(input))
+            Ok((Some(input), encoder))
         } else {
-            Ok(None)
+            Ok((None, encoder))
         }
     }
 
@@ -999,6 +1224,7 @@ impl Engine {
         incoming: &Incoming,
         negotiated: Negotiated,
         mut pending: Option<(String, CommandReply, DisplayPreset)>,
+        placements: &mut mpsc::Receiver<PlacementCommand>,
     ) -> Result<ReclaimPolicy> {
         let Negotiated {
             peer,
@@ -1014,40 +1240,84 @@ impl Engine {
         } else {
             AbrLink::Usb
         };
-        let mut abr = AbrController::new(link, mode.target_bitrate_kbps);
+        let max_bitrate_kbps = (session.link() == LinkType::Usb2).then_some(USB2_MAX_BITRATE_KBPS);
+        // Lossless USB does not need 2-second periodic IDRs during motion; StaticSharp
+        // handles idle clarity and ForceIdrReq handles any real discontinuity.
+        let gop_secs = (session.link() != LinkType::Lan).then_some(8);
+        let bitrate_limit = max_bitrate_kbps.unwrap_or(u32::MAX);
+        let mut abr = AbrController::for_mode(
+            link,
+            mode.target_bitrate_kbps.min(bitrate_limit),
+            mode.width,
+            mode.height,
+            mode.refresh_hz,
+        );
+        diag_info!(
+            "session",
+            "starting stream peer={} link={:?} mode={}x{}@{} requested_kbps={} effective_max_kbps={} abr_floor_kbps={} client_codecs={:?}",
+            name,
+            session.link(),
+            mode.width,
+            mode.height,
+            mode.refresh_hz,
+            mode.target_bitrate_kbps,
+            abr.max_kbps(),
+            abr.min_kbps(),
+            caps.supported_codecs
+        );
         let key = peer
             .usb_serial
             .clone()
             .unwrap_or_else(|| hex::encode(discovery_id(peer.id)));
-        let mut prepared = async {
-            let spec = validate_mode(&self.available_encoders, &caps, &mode)?;
-            *input = self
-                .prepare_video(display, peer.clone(), &mode, spec, &abr, 0)
+        let prepared = async {
+            common_codec(&self.available_encoders, &caps.supported_codecs)?;
+            let (worker, encoder) = self
+                .prepare_video(
+                    display,
+                    peer.clone(),
+                    &mode,
+                    &caps,
+                    (abr.settings(), max_bitrate_kbps, gop_secs),
+                    0,
+                )
                 .await?;
-            Ok(())
+            *input = worker;
+            if let Some((key, _, preset)) = pending.as_ref() {
+                self.state.save_preset(key.clone(), *preset)?;
+            }
+            Ok(encoder)
         }
         .await;
-        if prepared.is_ok() {
-            if let Some((key, _, preset)) = pending.as_ref() {
-                prepared = self.state.save_preset(key.clone(), *preset);
-            }
-        }
-        if let Err(error) = sender.send_control(&display_ack(&mode, &prepared), 0).await {
+        if let Err(error) = sender
+            .send_control(&display_ack(&mode, prepared.as_ref()), 0)
+            .await
+        {
+            diag_warn!(
+                "session",
+                "display ACK failed reclaim_policy=ReclaimNow: {error}"
+            );
             if let Some((_, reply, _)) = pending.take() {
                 respond(reply, &Err(error.into()));
             }
             return Ok(ReclaimPolicy::ReclaimNow);
         }
-        if let Err(error) = prepared {
-            if let Some((_, reply, _)) = pending.take() {
-                respond(reply, &Err(error));
-            } else {
-                eprintln!("session preparation: {error:#}");
+        let encoder = match prepared {
+            Ok(encoder) => encoder,
+            Err(error) => {
+                diag_error!(
+                    "session",
+                    "session preparation failed reclaim_policy=ReclaimNow: {error:#}"
+                );
+                if let Some((_, reply, _)) = pending.take() {
+                    respond(reply, &Err(error));
+                } else {
+                    eprintln!("session preparation: {error:#}");
+                }
+                // Give the peer time to consume the reliable rejection.
+                let _ = time::timeout(Duration::from_secs(1), recv(session)).await;
+                return Ok(ReclaimPolicy::ReclaimNow);
             }
-            // Give the peer time to consume the reliable rejection.
-            let _ = time::timeout(Duration::from_secs(1), recv(session)).await;
-            return Ok(ReclaimPolicy::ReclaimNow);
-        }
+        };
         let (apply, mut settings) = mpsc::channel(2);
         *self.state.live.lock().unwrap() = live.then_some(apply);
         let _live = LiveStatus(&self.state);
@@ -1060,10 +1330,19 @@ impl Engine {
                 width: mode.width,
                 height: mode.height,
                 hz: mode.refresh_hz,
-                codec: mode.codec,
+                codec: encoder.codec,
+                encoder: Some(encoder),
                 rx_fps_x10: 0,
+                tx_fps_x10: 0,
                 rtt_us: 0,
-                bitrate_kbps: abr.settings().bitrate_kbps,
+                bitrate_kbps: 0,
+                target_bitrate_kbps: mode.target_bitrate_kbps,
+                abr_bitrate_kbps: abr.settings().bitrate_kbps,
+                tx_bitrate_kbps: 0,
+                encode_p50_us: 0,
+                decode_avg_us: 0,
+                loss_permille: 0,
+                queue_depth: 0,
                 capabilities: caps.clone(),
                 address: session.lan().map(|lan| lan.peer_address().to_string()),
             });
@@ -1076,51 +1355,81 @@ impl Engine {
         let heartbeat = Mutex::new(Instant::now());
         let mut cursor_seq = 0;
         loop {
-            let (_, video) = display.video.as_ref().context("video worker unavailable")?;
+            let video = &display
+                .video
+                .as_ref()
+                .context("video worker unavailable")?
+                .worker;
             let mut release_error = None;
+            let mut capture_ready = |bounds| {
+                if let Some((_, handle, _)) = &mut display.active {
+                    if handle.virtual_bounds != bounds {
+                        handle.virtual_bounds = bounds;
+                        display.placement.remember(display.backend.as_ref(), handle);
+                    }
+                }
+            };
             let outcome = tokio::select! {
                 biased;
+                Some(command) = placements.recv() => StreamEvent::Placement(command),
                 Some(command) = settings.recv() => StreamEvent::Reconfigure(command),
-                result = watch_heartbeat(&heartbeat) => StreamEvent::End(result),
-                result = self.control(session, &mut abr, video, &heartbeat) => StreamEvent::End(result),
-                result = receive_input(session, input, video, &heartbeat, self.config.dry_run_input, &mut release_error) => StreamEvent::End(result),
-                result = video.ended() => StreamEvent::End(result),
-                result = video.send_frames(&sender) => StreamEvent::End(result.map(|()| ReclaimPolicy::GracePeriod)),
-                result = video.send_cursor(&sender, &mut cursor_seq) => StreamEvent::End(result.map(|()| ReclaimPolicy::GracePeriod)),
+                result = watch_heartbeat(&heartbeat) => StreamEvent::End("heartbeat", result),
+                result = self.control(session, &mut abr, video, &heartbeat) => StreamEvent::End("control channel", result),
+                result = receive_input(session, input, video, &heartbeat, self.config.dry_run_input, &mut release_error, &mut capture_ready) => StreamEvent::End("input channel", result),
+                result = video.ended() => StreamEvent::End("video worker", result),
+                result = publish_encoder_changes(video, &self.state) => StreamEvent::End("encoder status", result),
+                result = video.send_frames(&sender) => StreamEvent::End("video transmission", result.map(|()| ReclaimPolicy::GracePeriod)),
+                result = video.send_cursor(&sender, &mut cursor_seq) => StreamEvent::End("cursor transmission", result.map(|()| ReclaimPolicy::GracePeriod)),
             };
             let next = match outcome {
-                StreamEvent::End(outcome) => {
+                StreamEvent::End(reason, outcome) => {
                     if let Some(input) = input.take() {
                         if let Err(error) = input.finish().release {
                             release_error = Some(error);
                         }
                     }
                     if let Some(error) = release_error {
+                        diag_warn!("session", "session ended reason=input release reclaim_policy=ReclaimNow: {error:#}");
                         return Err(error).context("input release exhausted retries");
                     }
-                    let policy = outcome.unwrap_or_else(|error| {
+                    let policy = if !video.is_alive()
+                        || matches!(*video.capture_state.borrow(), CaptureState::Recovering)
+                    {
+                        ReclaimPolicy::ReclaimNow
+                    } else {
+                        outcome
+                            .as_ref()
+                            .copied()
+                            .unwrap_or(ReclaimPolicy::GracePeriod)
+                    };
+                    if let Err(error) = outcome {
+                        diag_warn!(
+                            "session",
+                            "session ended reason={reason} reclaim_policy={policy:?}: {error:#}"
+                        );
                         eprintln!("session ended: {error:#}");
-                        ReclaimPolicy::GracePeriod
-                    });
-                    return Ok(
-                        if !video.is_alive()
-                            || matches!(*video.capture_state.borrow(), CaptureState::Recovering)
-                        {
-                            ReclaimPolicy::ReclaimNow
-                        } else {
-                            policy
-                        },
-                    );
+                    } else {
+                        diag_info!(
+                            "session",
+                            "session ended reason={reason} reclaim_policy={policy:?}"
+                        );
+                    }
+                    return Ok(policy);
                 }
                 StreamEvent::Reconfigure(command) => command,
+                StreamEvent::Placement(command) => {
+                    self.apply_placement(display, input, command)?;
+                    *heartbeat.lock().unwrap() = Instant::now();
+                    continue;
+                }
             };
             let prepared =
                 selected_mode(next.preset, &caps, &self.available_encoders).and_then(|mode| {
-                    let spec = validate_mode(&self.available_encoders, &caps, &mode)?;
-                    Ok((mode, spec))
+                    validate_mode(&caps, &mode)?;
+                    Ok(mode)
                 });
-            let (new_mode, spec) = match prepared {
-                Ok(prepared) => prepared,
+            let new_mode = match prepared {
+                Ok(mode) => mode,
                 Err(error) => {
                     respond(next.reply, &Err(error));
                     continue;
@@ -1139,45 +1448,96 @@ impl Engine {
                     .release
                     .context("releasing input before display reconfiguration")?;
             }
-            let (_, old_video) = display.video.take().context("video worker unavailable")?;
+            let old_video = display
+                .video
+                .take()
+                .context("video worker unavailable")?
+                .worker;
+            let active_codec = old_video
+                .encoder_info
+                .borrow()
+                .as_ref()
+                .context("active encoder unavailable")?
+                .codec;
             let boundary = old_video.stop_and_next_frame();
-            let new_abr = AbrController::new(link, new_mode.target_bitrate_kbps);
+            let new_abr = AbrController::for_mode(
+                link,
+                new_mode.target_bitrate_kbps.min(bitrate_limit),
+                new_mode.width,
+                new_mode.height,
+                new_mode.refresh_hz,
+            );
+            diag_info!(
+                "session",
+                "reconfiguring stream mode={}x{}@{} requested_kbps={} effective_max_kbps={} abr_floor_kbps={}",
+                new_mode.width,
+                new_mode.height,
+                new_mode.refresh_hz,
+                new_mode.target_bitrate_kbps,
+                new_abr.max_kbps(),
+                new_abr.min_kbps()
+            );
             let reconfigured = async {
-                *input = self
-                    .prepare_video(display, peer.clone(), &new_mode, spec, &new_abr, boundary)
+                let (worker, encoder) = self
+                    .prepare_video(
+                        display,
+                        peer.clone(),
+                        &new_mode,
+                        &caps,
+                        (new_abr.settings(), max_bitrate_kbps, gop_secs),
+                        boundary,
+                    )
                     .await?;
-                self.state.save_preset(key.clone(), next.preset)
+                *input = worker;
+                self.state.save_preset(key.clone(), next.preset)?;
+                Ok(encoder)
             }
             .await;
-            if let Err(error) = reconfigured {
-                respond(next.reply, &Err(error));
-                if let Some(worker) = input.take() {
-                    worker
-                        .finish()
-                        .release
-                        .context("releasing input before display rollback")?;
-                }
-                display.video.take();
-                let spec = validate_mode(&self.available_encoders, &caps, &mode)?;
-                match self
-                    .prepare_video(display, peer.clone(), &mode, spec, &abr, boundary)
-                    .await
-                {
-                    Ok(restored) => *input = restored,
-                    Err(error) => {
-                        eprintln!("display rollback failed: {error:#}");
-                        return Ok(ReclaimPolicy::ReclaimNow);
+            let encoder = match reconfigured {
+                Ok(encoder) => encoder,
+                Err(error) => {
+                    respond(next.reply, &Err(error));
+                    if let Some(worker) = input.take() {
+                        worker
+                            .finish()
+                            .release
+                            .context("releasing input before display rollback")?;
                     }
+                    display.video.take();
+                    // The client still has its previous decoder during a rollback.
+                    let mut rollback_caps = caps.clone();
+                    rollback_caps.supported_codecs = vec![active_codec];
+                    match self
+                        .prepare_video(
+                            display,
+                            peer.clone(),
+                            &mode,
+                            &rollback_caps,
+                            (abr.settings(), max_bitrate_kbps, gop_secs),
+                            boundary,
+                        )
+                        .await
+                    {
+                        Ok((restored, _)) => *input = restored,
+                        Err(error) => {
+                            diag_warn!(
+                                "session",
+                                "display rollback failed reclaim_policy=ReclaimNow: {error:#}"
+                            );
+                            eprintln!("display rollback failed: {error:#}");
+                            return Ok(ReclaimPolicy::ReclaimNow);
+                        }
+                    }
+                    *heartbeat.lock().unwrap() = Instant::now();
+                    continue;
                 }
-                *heartbeat.lock().unwrap() = Instant::now();
-                continue;
-            }
+            };
             let published = async {
                 sender
                     .send_control(&ControlMessage::DisplayVideoBoundary(boundary), 0)
                     .await?;
                 sender
-                    .send_control(&display_ack(&new_mode, &Ok(())), 0)
+                    .send_control(&display_ack(&new_mode, Ok(&encoder)), 0)
                     .await?;
                 // Control and video can be delivered in either order. Wait until
                 // the client has installed this config before sending new video.
@@ -1199,14 +1559,18 @@ impl Engine {
                 .context("client did not acknowledge the new display mode")?
             }
             .await;
-            if published.is_err() {
+            if let Err(error) = &published {
+                diag_warn!(
+                    "session",
+                    "display reconfiguration ended session reclaim_policy=ReclaimNow: {error:#}"
+                );
                 respond(next.reply, &published);
                 return Ok(ReclaimPolicy::ReclaimNow);
             }
             mode = new_mode;
             abr = new_abr;
-            if let Some((_, video)) = &display.video {
-                video.force_idr();
+            if let Some(video) = &display.video {
+                video.worker.force_idr();
             }
             *heartbeat.lock().unwrap() = Instant::now();
             self.state.snapshot.send_modify(|state| {
@@ -1214,12 +1578,39 @@ impl Engine {
                     client.width = mode.width;
                     client.height = mode.height;
                     client.hz = mode.refresh_hz;
-                    client.codec = mode.codec;
-                    client.bitrate_kbps = abr.settings().bitrate_kbps;
+                    client.codec = encoder.codec;
+                    client.encoder = Some(encoder);
+                    client.target_bitrate_kbps = mode.target_bitrate_kbps;
+                    client.abr_bitrate_kbps = abr.settings().bitrate_kbps;
+                    client.bitrate_kbps = 0;
+                    client.tx_bitrate_kbps = 0;
                 }
             });
             respond(next.reply, &Ok(()));
         }
+    }
+}
+
+async fn publish_encoder_changes(video: &Video, state: &Shared) -> Result<ReclaimPolicy> {
+    let mut updates = video.encoder_info.clone();
+    loop {
+        let encoder = updates.borrow_and_update().clone();
+        state.snapshot.send_if_modified(|snapshot| {
+            let Some(client) = &mut snapshot.connected_client else {
+                return false;
+            };
+            if encoder
+                .as_ref()
+                .is_some_and(|info| info.codec == client.codec)
+                && client.encoder != encoder
+            {
+                client.encoder = encoder;
+                true
+            } else {
+                false
+            }
+        });
+        updates.changed().await.context("video encoder stopped")?;
     }
 }
 
@@ -1245,6 +1636,7 @@ impl Engine {
         heartbeat: &Mutex<Instant>,
     ) -> Result<ReclaimPolicy> {
         let sender = session.sender();
+        let mut telemetry_ticks = 0u64;
         loop {
             let frame = recv(session).await?;
             *heartbeat.lock().unwrap() = Instant::now();
@@ -1264,22 +1656,81 @@ impl Engine {
                         .await?;
                 }
                 ControlMessage::TelemetryReport(report) => {
+                    let metrics = video.stream_metrics();
+                    video.update_client_telemetry(&report, metrics.tx_fps_x10);
+                    let metrics = video.stream_metrics();
+                    let previous = abr.settings();
+                    let settings = abr.update_with_activity(
+                        &report,
+                        metrics.tx_bitrate_kbps,
+                        metrics.tx_in_flight,
+                    );
+                    if settings != previous {
+                        video.set_network(settings);
+                        diag_warn!(
+                            "abr",
+                            "bitrate {} -> {} kbps (reason={} floor={} max={} fec={:.0}% rtt={:.1}ms loss={}‰ q={} dec={:.1}ms tx={}k rx={}k)",
+                            previous.bitrate_kbps,
+                            settings.bitrate_kbps,
+                            abr.last_reason(),
+                            abr.min_kbps(),
+                            abr.max_kbps(),
+                            settings.fec_parity_ratio * 100.0,
+                            report.rtt_us as f64 / 1000.0,
+                            report.loss_permille,
+                            report.queue_depth,
+                            report.decode_avg_us as f64 / 1000.0,
+                            metrics.tx_bitrate_kbps,
+                            report.rx_kbps
+                        );
+                    }
+                    telemetry_ticks = telemetry_ticks.wrapping_add(1);
+                    if telemetry_ticks.is_multiple_of(10) {
+                        diag_info!(
+                            "stream",
+                            "link={:?} effective_max={}k abr={}k tx={}k rx={}k tx_fps={:.1} rx_fps={:.1} pace_fps={:.1} enc_p50={:.1}ms enc_p95={:.1}ms dec={:.1}ms rtt={:.1}ms loss={}‰ fec_rec={} q={} idr={} sharp={} client_idr={} dropped={}",
+                            session.link(),
+                            abr.max_kbps(),
+                            settings.bitrate_kbps,
+                            metrics.tx_bitrate_kbps,
+                            report.rx_kbps,
+                            f32::from(metrics.tx_fps_x10) / 10.0,
+                            f32::from(report.rx_fps_x10) / 10.0,
+                            f32::from(metrics.pace_fps_x10) / 10.0,
+                            metrics.encode_p50_us as f64 / 1000.0,
+                            metrics.encode_p95_us as f64 / 1000.0,
+                            report.decode_avg_us as f64 / 1000.0,
+                            report.rtt_us as f64 / 1000.0,
+                            report.loss_permille,
+                            report.fec_recovered,
+                            report.queue_depth,
+                            metrics.idr_frames,
+                            metrics.static_sharp_frames,
+                            metrics.client_idr_requests,
+                            metrics.dropped_frames
+                        );
+                    }
                     self.state.snapshot.send_modify(|state| {
                         if let Some(client) = &mut state.connected_client {
                             client.rx_fps_x10 = report.rx_fps_x10;
+                            client.tx_fps_x10 = metrics.tx_fps_x10;
                             client.rtt_us = report.rtt_us;
                             client.bitrate_kbps = report.rx_kbps;
+                            client.abr_bitrate_kbps = settings.bitrate_kbps;
+                            client.tx_bitrate_kbps = metrics.tx_bitrate_kbps;
+                            client.encode_p50_us = metrics.encode_p50_us;
+                            client.decode_avg_us = report.decode_avg_us;
+                            client.loss_permille = report.loss_permille;
+                            client.queue_depth = report.queue_depth;
                         }
                     });
-                    let previous = abr.settings();
-                    let settings = abr.update(&report);
-                    if settings != previous {
-                        video.set_network(settings);
-                    }
                 }
                 ControlMessage::SessionControl(SessionControl {
                     action: SessionAction::Disconnect(policy),
-                }) => return Ok(policy),
+                }) => {
+                    diag_info!("session", "client requested disconnect policy={policy:?}");
+                    return Ok(policy);
+                }
                 _ => {}
             }
         }
@@ -1299,6 +1750,7 @@ async fn receive_input(
     heartbeat: &Mutex<Instant>,
     dry: bool,
     release_error: &mut Option<anyhow::Error>,
+    capture_ready: &mut impl FnMut(RectI32),
 ) -> Result<ReclaimPolicy> {
     let mut capture = video.capture_state.clone();
     let receiver = session.receiver();
@@ -1316,14 +1768,16 @@ async fn receive_input(
                 }
                 video.recovery_input_released();
             }
-            CaptureState::Ready(bounds) if worker.is_none() => {
-                let mut input = InputWorker::start(bounds, dry, capture.clone())?;
-                (&mut input.ready)
-                    .await
-                    .context("input worker did not restart")?;
-                *worker = Some(input);
+            CaptureState::Ready(bounds) => {
+                capture_ready(bounds);
+                if worker.is_none() {
+                    let mut input = InputWorker::start(bounds, dry, capture.clone())?;
+                    (&mut input.ready)
+                        .await
+                        .context("input worker did not restart")?;
+                    *worker = Some(input);
+                }
             }
-            CaptureState::Ready(_) => {}
         }
         let frame = tokio::select! {
             biased;
@@ -1345,7 +1799,7 @@ async fn receive_input(
             ControlMessage::TouchFrame(event) => Input::Touch(event),
             ControlMessage::KeyEvent(event) => Input::Key(event),
             ControlMessage::ForceIdrReq(_) => {
-                video.force_idr();
+                video.note_client_idr_request(session.link() != LinkType::Lan);
                 continue;
             }
             _ => continue,
@@ -1531,6 +1985,131 @@ fn retry_release(mut release: impl FnMut() -> Result<()>) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn resolves_automatic_and_explicit_placement() {
+        use DisplayPlacementPreference::*;
+        let layout = DisplayLayout {
+            edge: RelativePlacement::LeftOfPrimary,
+            offset: -360,
+            secondary_anchor: None,
+        };
+        assert_eq!(Auto.resolve(None), RelativePlacement::RightOfPrimary.into());
+        assert_eq!(Auto.resolve(Some(layout.into())), layout);
+        assert_eq!(Left.resolve(Some(layout.into())), layout);
+        let anchored = DisplayLayout {
+            secondary_anchor: Some(RectI32 {
+                left: -2880,
+                top: -360,
+                width: 1920,
+                height: 1200,
+            }),
+            ..layout
+        };
+        assert_eq!(Auto.resolve(Some(anchored.into())), anchored);
+        assert_eq!(Left.resolve(Some(anchored.into())), layout);
+        for (preference, edge) in [
+            (Right, RelativePlacement::RightOfPrimary),
+            (Above, RelativePlacement::AbovePrimary),
+            (Below, RelativePlacement::BelowPrimary),
+        ] {
+            assert_eq!(preference.resolve(Some(layout.into())), edge.into());
+        }
+    }
+
+    #[test]
+    fn same_mode_attach_refreshes_live_bounds_and_remembers_them() {
+        struct MovedDisplay;
+
+        impl VirtualDisplayBackend for MovedDisplay {
+            fn probe(&self) -> Result<BackendProbeInfo, DisplayError> {
+                unreachable!("attaching the same mode only reads the active output")
+            }
+            fn attach_and_configure(
+                &mut self,
+                mode: &DisplayModeSpec,
+                placement: RelativePlacement,
+            ) -> Result<VirtualDisplayHandle, DisplayError> {
+                SyntheticMirror.attach_and_configure(mode, placement)
+            }
+            fn reconfigure(
+                &mut self,
+                _: &VirtualDisplayHandle,
+                _: &DisplayModeSpec,
+            ) -> Result<VirtualDisplayHandle, DisplayError> {
+                panic!("unchanged display mode must not reconfigure the output")
+            }
+            fn refresh_handle(
+                &self,
+                handle: &VirtualDisplayHandle,
+            ) -> Result<VirtualDisplayHandle, DisplayError> {
+                let mut current = handle.clone();
+                current.virtual_bounds.left = -2880;
+                current.virtual_bounds.top = -360;
+                Ok(current)
+            }
+            fn current_layout(
+                &self,
+                handle: &VirtualDisplayHandle,
+            ) -> Result<Option<DisplayLayout>, DisplayError> {
+                Ok(Some(DisplayLayout {
+                    edge: if handle.virtual_bounds.left < 0 {
+                        RelativePlacement::LeftOfPrimary
+                    } else {
+                        RelativePlacement::RightOfPrimary
+                    },
+                    offset: handle.virtual_bounds.top,
+                    secondary_anchor: None,
+                }))
+            }
+            fn detach_and_reclaim(&mut self, _: &VirtualDisplayHandle) -> Result<(), DisplayError> {
+                Ok(())
+            }
+            fn cleanup_orphans(&mut self) -> Result<usize, DisplayError> {
+                Ok(0)
+            }
+        }
+
+        let scratch = tempfile::tempdir().unwrap();
+        let path = scratch.path().join("app_settings.toml");
+        let peer = Peer {
+            id: Identity::load_or_create(scratch.path().join("identity.toml"))
+                .unwrap()
+                .device_id(),
+            usb_serial: None,
+        };
+        let mode = DisplayModeSpec {
+            width: 2880,
+            height: 1800,
+            refresh_hz: 60,
+            orientation: Orientation::Landscape,
+            scale_percent: 100,
+        };
+        let mut display = Display {
+            backend: Box::new(MovedDisplay),
+            active: None,
+            video: None,
+            placement: PlacementState::load(path.clone(), DisplayPlacementPreference::Auto),
+        };
+        assert_eq!(
+            display
+                .attach(peer.clone(), mode.clone())
+                .unwrap()
+                .virtual_bounds
+                .left,
+            0
+        );
+        let bounds = display.attach(peer, mode).unwrap().virtual_bounds;
+        assert_eq!((bounds.left, bounds.top), (-2880, -360));
+        assert_eq!(
+            devices::load_app_settings(&path).remembered_display_layout,
+            Some(SavedDisplayLayout {
+                edge: RelativePlacement::LeftOfPrimary,
+                offset: -360,
+                secondary_anchor: None,
+            })
+        );
+    }
+
     fn tablet_caps() -> ClientCapabilities {
         ClientCapabilities {
             max_width: 2880,
@@ -1541,7 +2120,7 @@ mod tests {
     }
 
     #[test]
-    fn fallback_accepts_both_hardware_codecs_and_native_tablet_resolution() {
+    fn accepts_native_tablet_resolution_with_either_codec() {
         let caps = tablet_caps();
         let preferred = DisplayPreset::from(&HostConfig::default());
         assert_eq!(
@@ -1558,7 +2137,7 @@ mod tests {
                 quality_preset: QualityPreset::SharpOffice,
                 target_bitrate_kbps: 85_000,
             };
-            let mode = validate_mode(&caps.supported_codecs, &caps, &request).unwrap();
+            let mode = validate_mode(&caps, &request).unwrap();
             assert_eq!(
                 (mode.width, mode.height, mode.refresh_hz),
                 (2880, 1800, 120)
@@ -1574,7 +2153,7 @@ mod tests {
     }
 
     #[test]
-    fn display_mode_rejects_non_landscape_or_unsupported_codec() {
+    fn display_mode_rejects_non_landscape() {
         let caps = tablet_caps();
         let mut mode = selected_mode(
             DisplayPreset::from(&HostConfig::default()),
@@ -1582,10 +2161,9 @@ mod tests {
             &[CodecId::H264],
         )
         .unwrap();
-        assert!(validate_mode(&[CodecId::Hevc], &caps, &mode).is_err());
         for orientation in [1, 2, 3, 255] {
             mode.orientation = orientation;
-            assert!(validate_mode(&[CodecId::H264], &caps, &mode)
+            assert!(validate_mode(&caps, &mode)
                 .unwrap_err()
                 .to_string()
                 .contains("Only Landscape"));
@@ -1614,6 +2192,124 @@ mod tests {
         assert!(selected_mode(preset, &caps, &[CodecId::Hevc]).is_err());
     }
 
+    #[test]
+    fn global_policy_determines_common_codec_across_acceleration_tiers() {
+        use crate::{AccelerationPriority::*, AdapterEncoderInfo, CodecPreference::*, CodecTier};
+
+        let caps = SystemCodecCapabilities {
+            adapters: vec![
+                AdapterEncoderInfo {
+                    name: "Discrete".into(),
+                    vendor_id: 0x10de,
+                    device_id: 1,
+                    luid: (0, 1),
+                    tier: CodecTier::DiscreteGpu,
+                    codecs: vec![CodecId::Hevc, CodecId::H264],
+                },
+                AdapterEncoderInfo {
+                    name: "Integrated".into(),
+                    vendor_id: 0x8086,
+                    device_id: 2,
+                    luid: (0, 2),
+                    tier: CodecTier::IntegratedGpu,
+                    codecs: vec![CodecId::H264],
+                },
+            ],
+            software_codecs: vec![CodecId::H264],
+        };
+        let tablet = tablet_caps();
+        let preset = DisplayPreset::from(&HostConfig::default());
+        for (acceleration_priority, codec_preference, auto_fallback, expected) in [
+            (
+                GpuFirst,
+                AutoHevcFirst,
+                false,
+                vec![CodecId::Hevc, CodecId::H264],
+            ),
+            (
+                GpuFirst,
+                H264First,
+                false,
+                vec![CodecId::H264, CodecId::Hevc],
+            ),
+            (
+                CpuHardwareFirst,
+                AutoHevcFirst,
+                false,
+                vec![CodecId::Hevc, CodecId::H264],
+            ),
+            (
+                CpuHardwareFirst,
+                AutoHevcFirst,
+                true,
+                vec![CodecId::Hevc, CodecId::H264],
+            ),
+            (SoftwareOnly, AutoHevcFirst, true, vec![CodecId::H264]),
+            (SoftwareOnly, H264First, false, vec![CodecId::H264]),
+        ] {
+            let codecs = caps.available_codecs(CodecPolicy {
+                acceleration_priority,
+                codec_preference,
+                auto_fallback,
+            });
+            assert_eq!(codecs, expected);
+            assert_eq!(
+                selected_mode(preset, &tablet, &codecs).unwrap().codec,
+                expected[0]
+            );
+        }
+        // Single-format H.264 client must remain eligible when a mixed GPU has H.264 on its capture adapter.
+        let strict_gpu = caps.available_codecs(CodecPolicy {
+            acceleration_priority: GpuFirst,
+            codec_preference: AutoHevcFirst,
+            auto_fallback: false,
+        });
+        assert_eq!(
+            common_codec(&strict_gpu, &[CodecId::H264]).unwrap(),
+            CodecId::H264
+        );
+        assert!(validate_bitrate(crate::MAX_TARGET_BITRATE_KBPS).is_ok());
+        assert!(validate_bitrate(crate::MAX_TARGET_BITRATE_KBPS + 1).is_err());
+
+        let software_only = SystemCodecCapabilities {
+            adapters: vec![],
+            ..caps
+        };
+        let codecs = software_only.available_codecs(CodecPolicy::default());
+        assert_eq!(
+            common_codec(&codecs, &[CodecId::H264]).unwrap(),
+            CodecId::H264
+        );
+        assert!(common_codec(&codecs, &[CodecId::Hevc]).is_err());
+    }
+
+    #[test]
+    fn display_ack_uses_the_opened_encoder_after_fallback() {
+        let mode = selected_mode(
+            DisplayPreset::from(&HostConfig::default()),
+            &tablet_caps(),
+            &[CodecId::Hevc, CodecId::H264],
+        )
+        .unwrap();
+        assert_eq!(mode.codec, CodecId::Hevc);
+        let encoder = ActiveEncoderInfo {
+            name: "Software MFT".into(),
+            codec: CodecId::H264,
+            tier: crate::CodecTier::CpuSoftware,
+            adapter_name: None,
+            zero_copy: false,
+            rate_control: "CBR".into(),
+            tuning_warnings: Vec::new(),
+            fallback_notes: vec!["HEVC encoder initialization failed".into()],
+        };
+        let ControlMessage::DisplayConfigAck(ack) = display_ack(&mode, Ok(&encoder)) else {
+            panic!("expected DisplayConfigAck")
+        };
+        assert!(ack.ok);
+        assert_eq!(ack.applied_codec, CodecId::H264);
+        assert!(ack.error_msg.is_none());
+    }
+
     #[tokio::test]
     async fn standby_client_pins_host_once_and_streams_through_live_reconfigure() {
         use paddesk_client_core::{ClientStandby, ClientStandbyConfig};
@@ -1629,7 +2325,11 @@ mod tests {
             enable_usb: false,
             backend: Backend::Mirror,
             source: Source::Synthetic,
-            codec: CodecId::Hevc,
+            codec_policy: CodecPolicy {
+                acceleration_priority: crate::AccelerationPriority::SoftwareOnly,
+                codec_preference: crate::CodecPreference::H264First,
+                ..CodecPolicy::default()
+            },
             dry_run_input: true,
             state_dir: Some(host_dir.clone()),
             pairing_requests: Some(pairing),
@@ -1649,14 +2349,14 @@ mod tests {
             width: 640,
             height: 400,
             hz: 60,
-            codec: CodecId::H264,
+            codec: CodecId::Hevc,
             target_bitrate_kbps: 12_000,
         };
         let updated = DisplayPreset {
             width: 800,
             height: 480,
             hz: 75,
-            codec: CodecId::H264,
+            codec: CodecId::Hevc,
             target_bitrate_kbps: 18_000,
         };
         let prompts = Arc::new(AtomicUsize::new(0));
@@ -1706,6 +2406,11 @@ mod tests {
                 assert_eq!(client.display.applied_w, initial.width);
                 assert_eq!(client.display.applied_codec, CodecId::H264);
                 let snapshot = host.snapshot();
+                let connected = snapshot.connected_client.as_ref().unwrap();
+                let encoder = connected.encoder.as_ref().unwrap();
+                assert_eq!(connected.codec, client.display.applied_codec);
+                assert_eq!(encoder.codec, connected.codec);
+                assert_eq!(encoder.tier, crate::CodecTier::CpuSoftware);
                 assert!(snapshot.discovered_devices.iter().any(|device| {
                     device.device_id == key && device.trusted && device.connected
                 }));
@@ -1726,9 +2431,28 @@ mod tests {
                     let original = client.next_frame().await.unwrap();
                     assert_eq!(original.display.generation, 0);
                     assert!(original.frame.vflags.contains(VideoFlags::IS_KEYFRAME));
+                    host.set_display_placement(DisplayPlacementPreference::Left)
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        host.snapshot().display_placement,
+                        DisplayPlacementPreference::Left
+                    );
+                    assert!(host.snapshot().connected_client.is_some());
+                    assert_eq!(client.display_config().generation, 0);
                     host.apply_live_settings(updated).await.unwrap();
                     let display = client.display_config();
                     assert_eq!(display.generation, 1);
+                    assert_eq!(display.config.applied_codec, CodecId::H264);
+                    assert_eq!(
+                        host.snapshot()
+                            .connected_client
+                            .unwrap()
+                            .encoder
+                            .unwrap()
+                            .codec,
+                        display.config.applied_codec
+                    );
                     assert_eq!(
                         (
                             display.config.applied_w,
@@ -1823,6 +2547,10 @@ mod tests {
             backend: Box::new(SyntheticMirror),
             active: None,
             video: None,
+            placement: PlacementState::load(
+                scratch.path().join("app_settings.toml"),
+                config.display_placement,
+            ),
         };
         let mode = DisplayConfigReq {
             width: 640,
@@ -1862,6 +2590,7 @@ mod tests {
         };
         let engine = test_engine(config, scratch.path().into(), id);
         let mut input = None;
+        let (_placement, mut placements) = mpsc::channel(1);
         let negotiated = Negotiated {
             peer: Peer {
                 id,
@@ -1874,7 +2603,14 @@ mod tests {
         };
         let (outcome, start) = time::timeout(Duration::from_secs(12), async {
             tokio::join!(
-                engine.stream(&mut display, &mut input, &incoming, negotiated, None),
+                engine.stream(
+                    &mut display,
+                    &mut input,
+                    &incoming,
+                    negotiated,
+                    None,
+                    &mut placements
+                ),
                 client_probe
             )
         })
@@ -1892,6 +2628,7 @@ mod tests {
     fn test_engine(config: HostConfig, path: PathBuf, id: DeviceId) -> Engine {
         let (snapshot, _) = watch::channel(HostSnapshot {
             running: true,
+            display_placement: config.display_placement,
             host_id: id,
             host_name: "test host".into(),
             local_ipv4_addresses: Vec::new(),
@@ -1900,6 +2637,11 @@ mod tests {
             vdd_probe_error: None,
             connected_client: None,
             usb_devices: Vec::new(),
+            codec_policy: config.codec_policy,
+            codec_capabilities: SystemCodecCapabilities {
+                software_codecs: vec![CodecId::H264],
+                ..SystemCodecCapabilities::default()
+            },
             available_encoders: vec![CodecId::H264],
             discovered_devices: Vec::new(),
             device_presets: Default::default(),
