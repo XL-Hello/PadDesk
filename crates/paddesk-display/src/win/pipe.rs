@@ -56,7 +56,7 @@ pub(super) fn send(command: DriverCommand<'_>) -> Result<Option<String>, Display
             format!("SETGPU {name}")
         }
         DriverCommand::SetGpu(_) => {
-            return Err(DisplayError::State("invalid driver GPU name".into()))
+            return Err(DisplayError::State("invalid driver GPU name".into()));
         }
         DriverCommand::GetSettings => "GETSETTINGS".into(),
     };
@@ -91,7 +91,7 @@ pub(super) fn send(command: DriverCommand<'_>) -> Result<Option<String>, Display
                 ]
                 .contains(&error.code()) =>
             {
-                break
+                break;
             }
             Err(error) => return Err(win_error("read MttVDD pipe reply", error)),
         }
@@ -136,6 +136,12 @@ fn open() -> Result<OwnedWinHandle, DisplayError> {
                     && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(25))
+            }
+            Err(error) if error.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                return Err(DisplayError::State(
+                    "MttVDD control pipe is still busy (0x800700E7) and may be wedged. Restart or repair the virtual display driver, or temporarily switch to the physical mirror backend."
+                        .into(),
+                ));
             }
             Err(error) => return Err(win_error("open MttVDD pipe", error)),
         }

@@ -1,7 +1,7 @@
 use super::{marker::DevicePaths, win_error};
 use crate::{
-    DisplayError, DisplayModeSpec, DisplayOutput, Orientation, RectI32, RelativePlacement,
-    VirtualDisplayHandle,
+    DisplayError, DisplayLayout, DisplayModeSpec, DisplayOutput, Orientation, RectI32,
+    RelativePlacement, VirtualDisplayHandle,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -340,6 +340,16 @@ impl Topology {
         mode: &DisplayModeSpec,
         placement: RelativePlacement,
     ) -> Result<VirtualDisplayHandle, DisplayError> {
+        self.configure_layout(target, mode, placement.into())
+    }
+
+    pub(super) fn configure_layout(
+        &self,
+        target: TargetKey,
+        mode: &DisplayModeSpec,
+        layout: DisplayLayout,
+    ) -> Result<VirtualDisplayHandle, DisplayError> {
+        let placement = layout.edge;
         let outputs = self.outputs()?;
         let primary = outputs
             .iter()
@@ -356,7 +366,7 @@ impl Topology {
             .filter(|output| !output.primary && TargetKey::from_handle(&output.handle) != target)
             .map(|output| output.handle.virtual_bounds)
             .collect();
-        let bounds = placement.bounds(primary.handle.virtual_bounds, &others, width, height)?;
+        let bounds = layout.bounds(primary.handle.virtual_bounds, &others, width, height)?;
         if placement == RelativePlacement::Mirror
             && (width != bounds.width as u32 || height != bounds.height as u32)
         {

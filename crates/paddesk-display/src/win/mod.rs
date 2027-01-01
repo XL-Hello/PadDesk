@@ -10,8 +10,8 @@ use self::{
     topology::{available_mtt_targets, TargetKey, Topology},
 };
 use crate::{
-    BackendProbeInfo, DisplayError, DisplayModeSpec, DisplayOutput, RelativePlacement, VddMode,
-    VddSettings, VirtualDisplayBackend, VirtualDisplayHandle,
+    BackendProbeInfo, DisplayError, DisplayLayout, DisplayModeSpec, DisplayOutput,
+    RelativePlacement, VddMode, VddSettings, VirtualDisplayBackend, VirtualDisplayHandle,
 };
 use std::{
     path::PathBuf,
@@ -45,7 +45,7 @@ struct Session {
     marker: Marker,
     target: Option<TargetKey>,
     rollback: Option<Topology>,
-    placement: RelativePlacement,
+    layout: DisplayLayout,
 }
 
 pub struct VddBackend {
@@ -178,6 +178,43 @@ fn complete_rollback<T>(
     Ok(())
 }
 
+fn vdd_output(
+    outputs: &[DisplayOutput],
+    handle: &VirtualDisplayHandle,
+) -> Result<VirtualDisplayHandle, DisplayError> {
+    outputs
+        .iter()
+        .find(|output| {
+            output.handle.backend_id == VDD
+                && TargetKey::from_handle(&output.handle) == TargetKey::from_handle(handle)
+        })
+        .map(|output| output.handle.clone())
+        .ok_or_else(|| DisplayError::State("MttVDD display is no longer active".into()))
+}
+
+fn live_layout(
+    outputs: &[DisplayOutput],
+    handle: &VirtualDisplayHandle,
+) -> Result<DisplayLayout, DisplayError> {
+    let primary = outputs
+        .iter()
+        .find(|output| output.primary && output.handle.backend_id != VDD)
+        .ok_or_else(|| DisplayError::State("no non-MttVDD primary display".into()))?;
+    let others: Vec<_> = outputs
+        .iter()
+        .filter(|output| {
+            !output.primary
+                && TargetKey::from_handle(&output.handle) != TargetKey::from_handle(handle)
+        })
+        .map(|output| output.handle.virtual_bounds)
+        .collect();
+    Ok(DisplayLayout::from_desktop_bounds(
+        primary.handle.virtual_bounds,
+        &others,
+        vdd_output(outputs, handle)?.virtual_bounds,
+    ))
+}
+
 fn reclaim_target(
     marker: &Marker,
     outputs: &[DisplayOutput],
@@ -245,6 +282,14 @@ impl VirtualDisplayBackend for VddBackend {
         mode: &DisplayModeSpec,
         placement: RelativePlacement,
     ) -> Result<VirtualDisplayHandle, DisplayError> {
+        self.attach_and_configure_layout(mode, placement.into())
+    }
+
+    fn attach_and_configure_layout(
+        &mut self,
+        mode: &DisplayModeSpec,
+        layout: DisplayLayout,
+    ) -> Result<VirtualDisplayHandle, DisplayError> {
         if self.session.is_some() {
             return Err(DisplayError::State(
                 "this backend already owns an active VDD session".into(),
@@ -284,7 +329,7 @@ impl VirtualDisplayBackend for VddBackend {
                 .iter()
                 .any(|output| output.handle.backend_id == VDD)
                 .then_some(initial),
-            placement,
+            layout,
         });
 
         let result = (|| {
@@ -319,7 +364,13 @@ impl VirtualDisplayBackend for VddBackend {
             store.write(&marker)?;
             self.session.as_mut().unwrap().marker = marker.clone();
 
-            let handle = Topology::active()?.configure(target, mode, placement)?;
+            let topology = Topology::active()?;
+            let layout = self.session.as_ref().unwrap().layout;
+            let handle = if layout.offset == 0 {
+                topology.configure(target, mode, layout.edge)?
+            } else {
+                topology.configure_layout(target, mode, layout)?
+            };
             marker.stage = LeaseStage::Active;
             store.write(&marker)?;
             let session = self.session.as_mut().unwrap();
@@ -345,6 +396,15 @@ impl VirtualDisplayBackend for VddBackend {
         handle: &VirtualDisplayHandle,
         mode: &DisplayModeSpec,
     ) -> Result<VirtualDisplayHandle, DisplayError> {
+        self.reconfigure_layout(handle, mode, None)
+    }
+
+    fn reconfigure_layout(
+        &mut self,
+        handle: &VirtualDisplayHandle,
+        mode: &DisplayModeSpec,
+        layout: Option<DisplayLayout>,
+    ) -> Result<VirtualDisplayHandle, DisplayError> {
         let session = self.session_for(handle)?;
         self.validate_mode(mode)?;
         let store = MarkerStore::local()?;
@@ -355,8 +415,15 @@ impl VirtualDisplayBackend for VddBackend {
             ));
         }
         let initial = Topology::active()?;
-        match initial.configure(TargetKey::from_handle(handle), mode, session.placement) {
-            Ok(handle) => Ok(handle),
+        let layout = match layout {
+            Some(layout) => layout,
+            None => live_layout(&initial.outputs()?, handle)?,
+        };
+        match initial.configure_layout(TargetKey::from_handle(handle), mode, layout) {
+            Ok(handle) => {
+                self.session.as_mut().unwrap().layout = layout;
+                Ok(handle)
+            }
             Err(error) => match initial.restore() {
                 Ok(()) => Err(error),
                 Err(restore) => Err(DisplayError::State(format!(
@@ -364,6 +431,22 @@ impl VirtualDisplayBackend for VddBackend {
                 ))),
             },
         }
+    }
+
+    fn current_layout(
+        &self,
+        handle: &VirtualDisplayHandle,
+    ) -> Result<Option<DisplayLayout>, DisplayError> {
+        self.session_for(handle)?;
+        live_layout(&display_outputs()?, handle).map(Some)
+    }
+
+    fn refresh_handle(
+        &self,
+        handle: &VirtualDisplayHandle,
+    ) -> Result<VirtualDisplayHandle, DisplayError> {
+        self.session_for(handle)?;
+        vdd_output(&display_outputs()?, handle)
     }
 
     fn detach_and_reclaim(&mut self, handle: &VirtualDisplayHandle) -> Result<(), DisplayError> {
@@ -461,6 +544,13 @@ impl VirtualDisplayBackend for PhysicalMirrorBackend {
         &mut self,
         handle: &VirtualDisplayHandle,
         _mode: &DisplayModeSpec,
+    ) -> Result<VirtualDisplayHandle, DisplayError> {
+        self.refresh_handle(handle)
+    }
+
+    fn refresh_handle(
+        &self,
+        handle: &VirtualDisplayHandle,
     ) -> Result<VirtualDisplayHandle, DisplayError> {
         display_outputs()?
             .into_iter()
