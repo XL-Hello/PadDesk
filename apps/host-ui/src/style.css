@@ -332,11 +332,11 @@ option { background: var(--bg-raised); }
 .detail-device { display: grid; gap: 12px; max-width: 760px; container-type: inline-size; }
 .selection-heading { display: flex; align-items: center; gap: 4px 12px; flex-wrap: wrap; }
 .capability { padding: 0 8px; border-radius: 4px; background: var(--bg-raised); overflow-wrap: anywhere; }
-.fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .fields label, .qr-details label, .qr-details { display: grid; gap: 4px; align-content: start; }
 .fields select { width: 100%; }
-@container (min-width: 400px) {
-  .fields label { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 8px; }
+@container (max-width: 320px) {
+  .fields { grid-template-columns: minmax(0, 1fr); }
 }
 .stream-panel { display: flex; flex-direction: column; }
 .stream-panel:has(#session:not([hidden])) { border-color: var(--border-control); }
@@ -355,6 +355,8 @@ option { background: var(--bg-raised); }
 }
 .telemetry dd { font-size: 18px; line-height: 24px; font-weight: 600; overflow-wrap: anywhere; }
 .stream-panel:has(#session:not([hidden])) .telemetry dd { color: var(--accent-soft); }
+.stream-panel:has(#session:not([hidden])) .telemetry dd.warning { color: var(--state-warning); }
+#logging-hint, #logging-feedback { overflow-wrap: anywhere; user-select: text; }
 .display-settings-box {
   display: flex;
   align-items: center;
@@ -366,8 +368,9 @@ option { background: var(--bg-raised); }
   border-radius: 8px;
   background: var(--bg-raised);
 }
-.display-settings-copy { display: grid; gap: 2px; min-width: 0; }
-.display-settings-title { font-weight: 500; line-height: 20px; }
+.display-placement-field { display: grid; gap: 4px; flex: 1 1 220px; min-width: 0; }
+.display-placement-field select { width: 100%; text-overflow: ellipsis; }
+#display-placement-hint { flex: 1 0 100%; }
 .display-settings-box button { flex: none; }
 .maintenance { padding-block-start: 4px; }
 .maintenance button { min-height: 32px; padding-inline: 8px; border-color: transparent; color: var(--text-secondary); }
@@ -394,8 +397,36 @@ option { background: var(--bg-raised); }
   gap: 8px;
 }
 .driver-details dd { text-align: end; }
+.driver-details dd, .driver-repair-guidance { overflow-wrap: anywhere; }
+.driver-repair-guidance {
+  padding: 8px 12px;
+  border-inline-start: 3px solid var(--state-warning);
+  background: var(--bg-raised);
+  color: var(--state-warning);
+}
+#vdd-feedback, #vdd-install-feedback, #host-notice {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+#host-notice {
+  max-height: min(30vh, 240px);
+  overflow-y: auto;
+}
 .service-setting { min-height: 44px; }
 .service-setting select { flex: 0 1 auto; }
+.codec-panel { grid-column: 1 / -1; }
+.codec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 24px;
+}
+.codec-controls, .codec-summary, .codec-capabilities { display: grid; gap: 8px; min-width: 0; }
+.codec-controls select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.codec-summary { padding: 12px; border-radius: 8px; background: var(--bg-raised); }
+.codec-capabilities > div { display: grid; grid-template-columns: 6em minmax(0, 1fr); gap: 8px; }
+.codec-capabilities dd { white-space: pre-line; overflow-wrap: anywhere; }
 input[role="switch"] {
   appearance: none;
   position: relative;
@@ -434,7 +465,7 @@ input[role="switch"]:not(:disabled):active { box-shadow: 0 0 0 4px var(--row-act
 }
 @media (max-width: 679px) {
   .workspace { padding: 16px; }
-  .connection-view, .settings-view { grid-template-columns: minmax(0, 1fr); }
+  .connection-view, .settings-view, .codec-grid { grid-template-columns: minmax(0, 1fr); }
   .navigation svg { display: none; }
   .pairing { grid-template-columns: minmax(0, 1fr) auto; }
   .pairing .actions { grid-column: 1 / -1; }

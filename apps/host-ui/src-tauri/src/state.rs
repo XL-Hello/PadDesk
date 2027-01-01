@@ -2,14 +2,15 @@ use std::{collections::BTreeMap, env, path::PathBuf};
 
 use paddesk_display::{VddBackend, VirtualDisplayBackend};
 use paddesk_host::{
-    Backend, CodecId, ConnectedClient, DiscoveredDevice, DisplayPreset, HostConfig, HostController,
-    LinkType, PairingRequest,
+    Backend, CodecId, CodecPolicy, CodecTier, ConnectedClient, DiscoveredDevice,
+    DisplayPlacementPreference, DisplayPreset, HostConfig, HostController, LinkType,
+    PairingRequest, SystemCodecCapabilities,
 };
 use paddesk_transport::identity::TrustStore;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use crate::driver::Diagnostics;
+use crate::driver::{Diagnostics, InstallResult};
 
 pub type AppState = Mutex<Service>;
 
@@ -19,7 +20,7 @@ pub struct PanelLifecycle {
     pub pending_reopen: bool,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DisplayBackend {
     Vdd,
@@ -78,15 +79,6 @@ pub enum Codec {
     H264,
 }
 
-impl From<Codec> for CodecId {
-    fn from(codec: Codec) -> Self {
-        match codec {
-            Codec::Hevc => Self::Hevc,
-            Codec::H264 => Self::H264,
-        }
-    }
-}
-
 impl From<CodecId> for Codec {
     fn from(codec: CodecId) -> Self {
         match codec {
@@ -102,7 +94,6 @@ pub struct Preset {
     pub width: u16,
     pub height: u16,
     pub hz: u16,
-    pub codec: Codec,
     pub target_bitrate_kbps: u32,
 }
 
@@ -112,7 +103,7 @@ impl From<Preset> for DisplayPreset {
             width: preset.width,
             height: preset.height,
             hz: preset.hz,
-            codec: preset.codec.into(),
+            codec: CodecId::H264,
             target_bitrate_kbps: preset.target_bitrate_kbps,
         }
     }
@@ -124,7 +115,6 @@ impl From<DisplayPreset> for Preset {
             width: preset.width,
             height: preset.height,
             hz: preset.hz,
-            codec: preset.codec.into(),
             target_bitrate_kbps: preset.target_bitrate_kbps,
         }
     }
@@ -134,7 +124,14 @@ impl From<DisplayPreset> for Preset {
 pub struct Service {
     pub host: Option<HostController>,
     pub settings: Settings,
+    pub codec_policy: CodecPolicy,
+    pub codec_capabilities: SystemCodecCapabilities,
+    pub file_logging_enabled: bool,
+    pub display_placement: DisplayPlacementPreference,
+    pub log_file_path: Option<String>,
     pub diagnostics: Diagnostics,
+    pub vdd_install_result: Option<InstallResult>,
+    pub vdd_probe_revision: u64,
     pub installing: bool,
     pub exiting: bool,
     pub notice: Option<String>,
@@ -147,11 +144,58 @@ fn host_data_dir() -> PathBuf {
         .join("host")
 }
 
+pub fn codec_policy_path() -> PathBuf {
+    host_data_dir().join("codec_policy.toml")
+}
+
+pub fn app_settings_path() -> PathBuf {
+    host_data_dir().join("app_settings.toml")
+}
+
 pub fn trust_store() -> TrustStore {
     TrustStore::new(host_data_dir().join("trusted_devices.toml"))
 }
 
 impl Service {
+    pub fn load() -> Self {
+        let codec_policy = paddesk_host::load_codec_policy(&codec_policy_path());
+        let saved = paddesk_host::load_app_settings(&app_settings_path());
+        let (file_logging_enabled, log_file_path, notice) = if saved.file_logging_enabled {
+            match paddesk_host::configure_file_logging(true, None) {
+                Ok(Some(path)) => (true, Some(path.display().to_string()), None),
+                Ok(None) => (false, None, None),
+                Err(error) => (
+                    false,
+                    None,
+                    Some(format!("无法开启同级目录日志记录：{error:#}")),
+                ),
+            }
+        } else {
+            (
+                false,
+                paddesk_host::default_log_path()
+                    .ok()
+                    .map(|path| path.display().to_string()),
+                None,
+            )
+        };
+        if file_logging_enabled {
+            paddesk_host::log_event(
+                "INFO",
+                "host-ui",
+                &format!("PadDesk Host started; codec_policy={codec_policy:?}"),
+            );
+        }
+        Self {
+            codec_policy,
+            file_logging_enabled,
+            display_placement: saved.display_placement,
+            log_file_path,
+            notice,
+            ..Self::default()
+        }
+    }
+
     pub fn running_host(&self) -> Option<&HostController> {
         self.host.as_ref().filter(|host| host.snapshot().running)
     }
@@ -231,13 +275,16 @@ impl Service {
             discovered_devices: live.map_or_else(Vec::new, |host| {
                 host.discovered_devices.iter().map(Device::from).collect()
             }),
-            available_encoders: live.map_or_else(Vec::new, |host| {
-                host.available_encoders
-                    .iter()
-                    .copied()
-                    .map(Codec::from)
-                    .collect()
-            }),
+            available_encoders: live
+                .map_or_else(
+                    || self.codec_capabilities.available_codecs(self.codec_policy),
+                    |host| host.available_encoders.clone(),
+                )
+                .into_iter()
+                .map(Codec::from)
+                .collect(),
+            codec_policy: live.map_or(self.codec_policy, |host| host.codec_policy),
+            codec_capabilities: CodecCapabilities::from(&self.codec_capabilities),
             device_presets: live.map_or_else(BTreeMap::new, |host| {
                 host.device_presets
                     .iter()
@@ -252,7 +299,12 @@ impl Service {
                 .map(Pairing::from),
             trusted_devices: trusted.into_iter().map(hex::encode).collect(),
             settings,
+            file_logging_enabled: self.file_logging_enabled,
+            display_placement: live.map_or(self.display_placement, |host| host.display_placement),
+            exiting: self.exiting,
+            log_file_path: self.log_file_path.clone(),
             vdd: self.diagnostics.clone(),
+            vdd_install_result: self.vdd_install_result.clone(),
             error: self
                 .notice
                 .clone()
@@ -277,19 +329,62 @@ pub struct Snapshot {
     sequence: u64,
     running: bool,
     installing: bool,
+    exiting: bool,
     host_id: Option<String>,
     host_name: String,
     local_ipv4_addresses: Vec<String>,
     listen_port: Option<u16>,
     discovered_devices: Vec<Device>,
     available_encoders: Vec<Codec>,
+    codec_policy: CodecPolicy,
+    codec_capabilities: CodecCapabilities,
     device_presets: BTreeMap<String, Preset>,
     connected_client: Option<Client>,
     pairing_request: Option<Pairing>,
     trusted_devices: Vec<String>,
     settings: Settings,
+    file_logging_enabled: bool,
+    display_placement: DisplayPlacementPreference,
+    log_file_path: Option<String>,
     vdd: Diagnostics,
+    vdd_install_result: Option<InstallResult>,
     error: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CodecCapabilities {
+    adapters: Vec<CodecAdapter>,
+    software_codecs: Vec<Codec>,
+}
+
+#[derive(Clone, Serialize)]
+struct CodecAdapter {
+    name: String,
+    tier: CodecTier,
+    codecs: Vec<Codec>,
+}
+
+impl From<&SystemCodecCapabilities> for CodecCapabilities {
+    fn from(capabilities: &SystemCodecCapabilities) -> Self {
+        Self {
+            adapters: capabilities
+                .adapters
+                .iter()
+                .map(|adapter| CodecAdapter {
+                    name: adapter.name.clone(),
+                    tier: adapter.tier,
+                    codecs: adapter.codecs.iter().copied().map(Codec::from).collect(),
+                })
+                .collect(),
+            software_codecs: capabilities
+                .software_codecs
+                .iter()
+                .copied()
+                .map(Codec::from)
+                .collect(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -348,13 +443,29 @@ struct Client {
     height: u16,
     hz: u16,
     codec: Codec,
+    encoder_tier: Option<CodecTier>,
+    encoder_tier_label: Option<&'static str>,
+    encoder_name: Option<String>,
+    encoder_adapter: Option<String>,
+    encoder_rate_control: Option<String>,
+    zero_copy: Option<bool>,
+    fallback_notes: Vec<String>,
     fps: f32,
+    tx_fps: f32,
     rtt_ms: f32,
     bitrate_kbps: u32,
+    target_bitrate_kbps: u32,
+    abr_bitrate_kbps: u32,
+    tx_bitrate_kbps: u32,
+    encode_p50_ms: f32,
+    decode_avg_ms: f32,
+    loss_permille: u16,
+    queue_depth: u8,
 }
 
 impl From<&ConnectedClient> for Client {
     fn from(client: &ConnectedClient) -> Self {
+        let encoder = client.encoder.as_ref();
         Self {
             name: client.device_name.clone(),
             link: link_name(client.link),
@@ -362,9 +473,24 @@ impl From<&ConnectedClient> for Client {
             height: client.height,
             hz: client.hz,
             codec: client.codec.into(),
+            encoder_tier: encoder.map(|info| info.tier),
+            encoder_tier_label: encoder.map(|info| info.tier.label()),
+            encoder_name: encoder.map(|info| info.name.clone()),
+            encoder_adapter: encoder.and_then(|info| info.adapter_name.clone()),
+            encoder_rate_control: encoder.map(|info| info.rate_control.clone()),
+            zero_copy: encoder.map(|info| info.zero_copy),
+            fallback_notes: encoder.map_or_else(Vec::new, |info| info.fallback_notes.clone()),
             fps: f32::from(client.rx_fps_x10) / 10.0,
+            tx_fps: f32::from(client.tx_fps_x10) / 10.0,
             rtt_ms: client.rtt_us as f32 / 1_000.0,
             bitrate_kbps: client.bitrate_kbps,
+            target_bitrate_kbps: client.target_bitrate_kbps,
+            abr_bitrate_kbps: client.abr_bitrate_kbps,
+            tx_bitrate_kbps: client.tx_bitrate_kbps,
+            encode_p50_ms: client.encode_p50_us as f32 / 1_000.0,
+            decode_avg_ms: client.decode_avg_us as f32 / 1_000.0,
+            loss_permille: client.loss_permille,
+            queue_depth: client.queue_depth,
         }
     }
 }

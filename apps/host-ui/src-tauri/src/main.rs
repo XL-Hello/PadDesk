@@ -13,13 +13,17 @@ mod state;
 
 #[cfg(windows)]
 fn main() {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(driver::ELEVATED_INSTALL))
+    let mut args = std::env::args_os().skip(1);
+    if let Some(mode) = args
+        .next()
+        .as_deref()
+        .and_then(driver::InstallMode::from_arg)
     {
-        if let Err(error) = driver::install_elevated() {
-            driver::show_install_error(&error);
-            std::process::exit(1);
-        }
-        return;
+        let pipe = args.next();
+        let (code, detail) =
+            driver::install_elevated(mode).unwrap_or_else(|error| (1, Some(error)));
+        driver::report_install_result(pipe.as_deref(), code, detail.as_deref());
+        std::process::exit(code as i32);
     }
     app::run();
 }

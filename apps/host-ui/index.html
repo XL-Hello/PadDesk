@@ -61,7 +61,7 @@
         <main class="workspace">
           <div class="global-alerts">
             <div id="window-feedback" class="notice" role="alert" hidden></div>
-            <div id="host-notice" class="notice" role="alert" hidden></div>
+            <div id="host-notice" class="notice" role="alert" tabindex="0" hidden></div>
             <div id="service-feedback" class="notice" role="status" hidden></div>
             <div id="operation" class="notice" role="status" hidden></div>
             <button id="retry" hidden>重试读取状态</button>
@@ -93,7 +93,7 @@
             <div class="connection-detail">
               <section class="panel detail" aria-labelledby="detail-heading">
                 <h2 id="detail-heading">显示与画质</h2>
-                <p id="detail-empty" class="caption">选择在线设备后可设置分辨率、刷新率、编码和码率。</p>
+                <p id="detail-empty" class="caption">选择在线设备后可设置分辨率、刷新率和码率。</p>
                 <div id="detail-device" class="detail-device" hidden>
                   <div class="selection-heading">
                     <p id="selected-name" class="selected-name"></p>
@@ -102,7 +102,6 @@
                   <div class="fields">
                     <label>分辨率 <select id="resolution" class="numeric" disabled></select></label>
                     <label>刷新率 <select id="hz" class="numeric" disabled></select></label>
-                    <label>视频编码 <select id="codec" disabled></select></label>
                     <label>目标码率 <select id="bitrate" class="numeric" disabled></select></label>
                   </div>
                   <p id="preset-hint" class="caption"></p>
@@ -129,14 +128,26 @@
                   <div><dt>编码格式</dt><dd id="live-codec">—</dd></div>
                   <div><dt>接收帧率</dt><dd id="live-fps">—</dd></div>
                   <div><dt>往返延迟</dt><dd id="live-rtt">—</dd></div>
-                  <div><dt>实时码率</dt><dd id="live-bitrate">—</dd></div>
+                  <div><dt>实时接收码率</dt><dd id="live-bitrate">—</dd></div>
+                  <div><dt>编码输出码率</dt><dd id="live-tx-bitrate">—</dd></div>
+                  <div><dt>ABR 目标码率</dt><dd id="live-abr-bitrate">—</dd></div>
+                  <div><dt>编码 / 解码耗时</dt><dd id="live-latency">—</dd></div>
                 </dl>
+                <p id="live-encoder-detail" class="caption" hidden></p>
+                <p id="live-stream-diagnostics" class="caption numeric" hidden></p>
                 <div class="display-settings-box">
-                  <div class="display-settings-copy">
-                    <p class="display-settings-title">系统屏幕设置</p>
-                    <p class="caption">快速打开 Windows「系统 - 屏幕」，调整多屏排列与缩放。</p>
-                  </div>
+                  <label class="display-placement-field">
+                    <span>副屏位置</span>
+                    <select id="display-placement" aria-describedby="display-placement-hint">
+                      <option value="auto">自动记住（跟随系统拖动）</option>
+                      <option value="right">主屏右侧</option>
+                      <option value="left">主屏左侧</option>
+                      <option value="above">主屏上方</option>
+                      <option value="below">主屏下方</option>
+                    </select>
+                  </label>
                   <button id="open-display-settings" type="button">打开屏幕设置</button>
+                  <p id="display-placement-hint" class="caption" hidden>副屏位置在虚拟显示模式下生效。</p>
                 </div>
                 <p id="stream-feedback" class="feedback" role="status" hidden></p>
                 <div class="actions maintenance">
@@ -188,10 +199,17 @@
                 <div><dt>可用分辨率</dt><dd id="vdd-resolutions"></dd></div>
               </dl>
               <p id="vdd-detail" class="caption" hidden></p>
+              <p id="vdd-repair-guidance" class="driver-repair-guidance caption" role="status" hidden></p>
               <div class="actions">
-                <button id="install" class="wide-action" disabled>静默安装驱动</button>
+                <button id="install" class="primary wide-action" disabled>静默安装驱动</button>
+                <button id="install-interactive" disabled>交互式安装</button>
+                <button id="repair-driver" aria-describedby="vdd-repair-guidance" disabled>重启并修复驱动</button>
+                <button id="export-driver" disabled>导出驱动包</button>
+                <button id="refresh-driver" disabled>重新检测</button>
                 <span class="caption" id="vdd-target">需通过 Windows UAC</span>
               </div>
+              <p class="caption">静默安装失败时可选择「交互式安装」，在 Windows 安全提示中确认发布者。自行安装官方 MttVDD、导出驱动包手动安装或修改配置后，点击「重新检测」。</p>
+              <p id="vdd-install-feedback" class="feedback" role="status" hidden></p>
               <p id="vdd-feedback" class="feedback" role="status" hidden></p>
             </section>
 
@@ -212,6 +230,46 @@
                   <option value="mirror">主屏镜像</option>
                 </select>
               </label>
+              <div class="service-setting">
+                <label for="enable-file-logging">日志记录</label>
+                <input id="enable-file-logging" type="checkbox" role="switch" aria-describedby="logging-hint" disabled />
+              </div>
+              <p id="logging-hint" class="caption">开启后将在程序同级目录输出 paddesk-host.log，便于排查画质与连接问题。</p>
+              <p id="logging-feedback" class="feedback" role="status" hidden></p>
+            </section>
+            <section class="panel codec-panel" aria-labelledby="codec-heading">
+              <h2 id="codec-heading">编解码与硬件加速</h2>
+              <div class="codec-grid">
+                <div class="codec-controls">
+                  <p id="codec-hint" class="caption">修改后自动保存。</p>
+                  <label for="acceleration-priority">硬件加速优先级</label>
+                  <select id="acceleration-priority" aria-describedby="codec-hint" disabled>
+                    <option value="gpu_first">GPU 独显优先（同卡零拷贝 → 独显 → 核显 → 软编）</option>
+                    <option value="cpu_hardware_first">CPU 核显优先（同卡零拷贝 → 核显 → 独显 → 软编）</option>
+                    <option value="software_only">仅 CPU 软件（兼容性兜底）</option>
+                  </select>
+                  <label for="codec-preference">编码格式偏好</label>
+                  <select id="codec-preference" aria-describedby="codec-hint" disabled>
+                    <option value="auto_hevc_first">自动（优先 HEVC，自动降档 H.264）</option>
+                    <option value="h264_first">优先 H.264（兼容性最佳）</option>
+                  </select>
+                  <div class="service-setting">
+                    <label for="auto-fallback">自动降档</label>
+                    <input id="auto-fallback" type="checkbox" role="switch" aria-describedby="codec-hint fallback-hint" checked disabled />
+                  </div>
+                  <p id="fallback-hint" class="caption">开启后，编码器初始化失败时会尝试下一档，直至 CPU 软件编码。</p>
+                </div>
+                <section class="codec-summary" aria-labelledby="codec-summary-heading">
+                  <h3 id="codec-summary-heading">本机编解码能力</h3>
+                  <dl class="codec-capabilities">
+                    <div><dt>GPU 独显</dt><dd id="discrete-gpu">—</dd></div>
+                    <div><dt>CPU 核显</dt><dd id="integrated-gpu">—</dd></div>
+                    <div><dt>CPU 软件</dt><dd id="cpu-software">—</dd></div>
+                  </dl>
+                  <p id="codec-preview" class="caption" role="status"></p>
+                </section>
+              </div>
+              <p id="codec-feedback" class="feedback" role="status" hidden></p>
             </section>
           </section>
         </main>
