@@ -29,7 +29,8 @@ const SERVICE: &str = "localabstract:paddesk_usb";
 const LEGACY_VERSION: u32 = 0x0100_0000;
 const VERSION: u32 = 0x0100_0001;
 const MAX_DATA: usize = 256 * 1024;
-const USB_WRITE: usize = 16 * 1024;
+// Bound the bulk write while reverse-direction input waits on this bridge.
+const USB_WRITE: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(4);
 const LOCAL_ID: u32 = 1;
 
@@ -521,9 +522,8 @@ async fn connect_direct(
     })
     .await??;
 
-    // The mux also waits for receiver credit on either ADB path. Keep the
-    // direct bridge bounded to one ADB payload while a bulk WRTE is pending.
-    let (stream, bridge) = async_io::duplex(USB_WRITE);
+    // Buffer a negotiated ADB payload, or 64 KiB for peers with small payload limits.
+    let (stream, bridge) = async_io::duplex(max_data.max(64 * 1024));
     tokio::spawn(async move {
         if let Err(error) = run_bridge(read, write, bridge, remote, version, max_data).await {
             tracing::debug!(%error, "ADB Bulk tunnel stopped");

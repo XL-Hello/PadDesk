@@ -27,6 +27,8 @@ use crate::{
 pub const SERVER_USB3: u8 = 0x02;
 
 const VIDEO_CHUNK: usize = 16 * 1024;
+// Complete frames get one credit. Larger frames leave room for realtime traffic between chunks.
+const UNFRAGMENTED_VIDEO_MAX: usize = 512 * 1024;
 const MAX_VIDEO: usize = 16 * 1024 * 1024 - paddesk_protocol::USB_VIDEO_HEADER_LEN;
 // Zero flags also support an unfragmented video mux frame. Fragments repeat
 // the video header and can be interleaved with complete realtime messages.
@@ -414,9 +416,14 @@ async fn write_tunnel(
             let frame = UsbMuxFrame::new(UsbChannel::Cursor, 1, Bytes::copy_from_slice(&payload))?;
             write_frame(&mut write, frame).await?;
         } else if let Some(video) = active.as_mut().filter(|_| credit_deadline.is_none()) {
-            let end = (video.offset + VIDEO_CHUNK).min(video.annex_b.len());
+            let len = video.annex_b.len();
+            let end = if video.offset == 0 && len <= UNFRAGMENTED_VIDEO_MAX {
+                len
+            } else {
+                (video.offset + VIDEO_CHUNK).min(len)
+            };
             let flags = (if video.offset != 0 { CONTINUATION } else { 0 })
-                | (if end < video.annex_b.len() { MORE } else { 0 });
+                | (if end < len { MORE } else { 0 });
             let header = UsbMuxCodec::video_headers(flags, video.header, end - video.offset)?;
             write.write_all(&header).await?;
             write.write_all(&video.annex_b[video.offset..end]).await?;
@@ -674,15 +681,145 @@ pub fn bind_usb_abstract(name: &str) -> std::io::Result<tokio::net::UnixListener
 mod tests {
     use super::*;
     use paddesk_protocol::{
-        ClientHello, KeyEvent, Ping, Platform, PROTOCOL_VERSION, USB_MUX_HEADER_LEN,
-        USB_VIDEO_HEADER_LEN,
+        AuthState, ClientHello, KeyEvent, Ping, Platform, ServerHello, PROTOCOL_VERSION,
+        USB_MUX_HEADER_LEN, USB_VIDEO_HEADER_LEN,
     };
     use std::future::Future;
+
+    const WHOLE_FRAME_SIZES: [usize; 3] = [64 * 1024, 256 * 1024, 512 * 1024];
+
+    fn client_hello() -> ControlMessage<'static> {
+        ControlMessage::ClientHello(ClientHello {
+            proto_ver: PROTOCOL_VERSION,
+            device_id: [1; 16],
+            device_name: "duplex test".into(),
+            platform: Platform::Android,
+            screen_w: 640,
+            screen_h: 400,
+            max_refresh_hz: 60,
+            dpi: 96,
+            decoders: Vec::new(),
+            link_hint: LinkType::Usb3,
+        })
+    }
+
+    async fn send_cable_hello(cable: &mut (impl AsyncWrite + Unpin)) {
+        let payload = encode_message(Lane::Control, &client_hello(), VIDEO_CREDIT).unwrap();
+        let hello = UsbMuxFrame::new(UsbChannel::Control, 0, payload).unwrap();
+        write_frame(cable, hello).await.unwrap();
+    }
+
+    fn video_header(frame_id: u32) -> UsbVideoHeader {
+        UsbVideoHeader {
+            frame_id,
+            capture_ts_us: frame_id,
+            vflags: VideoFlags::IS_KEYFRAME,
+            reserved: 0,
+        }
+    }
+
+    #[test]
+    fn client_still_accepts_a_whole_frame_at_the_mux_limit() {
+        let header = video_header(1);
+        assert!(UsbMuxCodec::video_headers(0, header, MAX_VIDEO).is_ok());
+        assert!(UsbMuxCodec::video_headers(0, header, MAX_VIDEO + 1).is_err());
+        let bytes = Bytes::from(vec![0x5a; MAX_VIDEO]);
+        assert!(assemble_video(&mut None, MORE, header, bytes.clone()).is_err());
+        let frame = assemble_video(&mut None, 0, header, bytes.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.annex_b, bytes);
+    }
+
+    #[tokio::test]
+    async fn whole_video_uses_one_mux_frame_and_one_credit() {
+        timeout_test(async {
+            let (host, mut cable) = tokio::io::duplex(64 * 1024);
+            let host = UsbSession::new(host, UsbRole::Host, LinkType::Usb2);
+            send_cable_hello(&mut cable).await;
+            host.receiver().recv_control().await.unwrap().unwrap();
+            for size in WHOLE_FRAME_SIZES {
+                let header = video_header(size as u32);
+                let annex_b: Bytes = (0..size)
+                    .map(|index| index as u8)
+                    .collect::<Vec<_>>()
+                    .into();
+                let complete = host
+                    .sender()
+                    .send_video_frame(header, annex_b.clone())
+                    .unwrap();
+                let (mux, payload) = read_mux(&mut cable).await;
+                assert_eq!((mux.channel, mux.flags), (UsbChannel::Video, 0));
+                let mux = UsbMuxFrame {
+                    header: mux,
+                    payload: payload.into(),
+                };
+                let (wire_header, bytes) = mux.video().unwrap().unwrap();
+                assert_eq!(wire_header, header);
+                let frame = assemble_video(&mut None, mux.header.flags, wire_header, bytes)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(frame.annex_b, annex_b);
+                let wait = complete.wait();
+                tokio::pin!(wait);
+                assert!(
+                    std::future::poll_fn(|cx| std::task::Poll::Ready(wait.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                write_video_credit(&mut cable).await.unwrap();
+                wait.await.unwrap();
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn whole_video_round_trips_through_client_session() {
+        timeout_test(async {
+            let (host, client) = tokio::io::duplex(64 * 1024);
+            let host = UsbSession::new(host, UsbRole::Host, LinkType::Usb2);
+            let client = UsbSession::new(client, UsbRole::Client, LinkType::Usb2);
+            client
+                .sender()
+                .send_control(&client_hello(), 0)
+                .await
+                .unwrap();
+            host.receiver().recv_control().await.unwrap().unwrap();
+            let hello = ControlMessage::ServerHello(ServerHello {
+                proto_ver: PROTOCOL_VERSION,
+                host_id: [2; 16],
+                host_name: "duplex test host".into(),
+                auth_state: AuthState::PairRequired,
+                encoders: Vec::new(),
+                vdd_available: false,
+            });
+            host.sender().send_control(&hello, 0).await.unwrap();
+            client.receiver().recv_control().await.unwrap().unwrap();
+            for size in WHOLE_FRAME_SIZES {
+                let header = video_header(size as u32);
+                let annex_b = Bytes::from(vec![0x5a; size]);
+                host.sender()
+                    .send_video_frame(header, annex_b.clone())
+                    .unwrap()
+                    .wait()
+                    .await
+                    .unwrap();
+                let UsbMedia::Video(frame) = client.receiver().recv_media().await.unwrap() else {
+                    panic!("expected video");
+                };
+                assert_eq!(frame.frame_id, header.frame_id);
+                assert_eq!(frame.capture_ts_us, header.capture_ts_us);
+                assert_eq!(frame.vflags, header.vflags);
+                assert_eq!(frame.annex_b, annex_b);
+            }
+        })
+        .await;
+    }
 
     #[tokio::test]
     async fn realtime_preempts_fragmented_video_and_pending_video_coalesces() {
         timeout_test(async {
-            // This sink has enough local capacity for the entire frame.
             // Delay receiver credit to simulate a slow ADB/Android consumer.
             let (host, mut cable) = tokio::io::duplex(VIDEO_CHUNK * 8);
             let host = UsbSession::new(host, UsbRole::Host, LinkType::Usb3);
@@ -704,7 +841,8 @@ mod tests {
                     )
                     .unwrap()
             };
-            let active = submit(1, true, VIDEO_CHUNK * 2);
+            let frame_size = 512 * 1024 + 1;
+            let active = submit(1, true, frame_size);
             let header = read_mux_header(&mut cable).await;
             assert_eq!((header.channel, header.flags), (UsbChannel::Video, MORE));
             assert_eq!(
@@ -712,25 +850,7 @@ mod tests {
                 USB_VIDEO_HEADER_LEN + VIDEO_CHUNK
             );
             // Reverse-direction input still flows with a video fragment outstanding.
-            let hello = ControlMessage::ClientHello(ClientHello {
-                proto_ver: PROTOCOL_VERSION,
-                device_id: [1; 16],
-                device_name: "duplex test".into(),
-                platform: Platform::Android,
-                screen_w: 640,
-                screen_h: 400,
-                max_refresh_hz: 60,
-                dpi: 96,
-                decoders: Vec::new(),
-                link_hint: LinkType::Usb3,
-            });
-            let hello = UsbMuxFrame::new(
-                UsbChannel::Control,
-                0,
-                encode_message(Lane::Control, &hello, VIDEO_CREDIT).unwrap(),
-            )
-            .unwrap();
-            write_frame(&mut cable, hello).await.unwrap();
+            send_cable_hello(&mut cable).await;
             host.receiver().recv_control().await.unwrap().unwrap();
             let key = KeyEvent {
                 seq: 1,
@@ -785,7 +905,14 @@ mod tests {
             };
             sender.send_cursor_move(movement).unwrap();
             let first = read_payload(&mut cable, header.payload_len).await;
-            assert_eq!(UsbVideoHeader::decode(&first).unwrap().frame_id, 1);
+            let (video, bytes) = UsbVideoHeader::split_payload(&first).unwrap();
+            assert_eq!(video.frame_id, 1);
+            let mut partial = None;
+            assert!(
+                assemble_video(&mut partial, MORE, video, Bytes::copy_from_slice(bytes))
+                    .unwrap()
+                    .is_none()
+            );
             let (header, _) = read_mux(&mut cable).await;
             assert_eq!(header.channel, UsbChannel::Control);
             control.await.unwrap();
@@ -800,10 +927,28 @@ mod tests {
                 "video advanced before receiver credit"
             );
             write_video_credit(&mut cable).await.unwrap();
-            let (header, bytes) = read_mux(&mut cable).await;
-            assert_eq!(header.flags, CONTINUATION);
-            assert_eq!(UsbVideoHeader::decode(&bytes).unwrap().frame_id, 1);
-            write_video_credit(&mut cable).await.unwrap();
+            for offset in (VIDEO_CHUNK..frame_size).step_by(VIDEO_CHUNK) {
+                let (header, payload) = read_mux(&mut cable).await;
+                let size = (frame_size - offset).min(VIDEO_CHUNK);
+                let last = offset + size == frame_size;
+                assert_eq!(header.channel, UsbChannel::Video);
+                assert_eq!(header.flags, CONTINUATION | if last { 0 } else { MORE });
+                let (video, bytes) = UsbVideoHeader::split_payload(&payload).unwrap();
+                assert_eq!(bytes.len(), size);
+                let frame = assemble_video(
+                    &mut partial,
+                    header.flags,
+                    video,
+                    Bytes::copy_from_slice(bytes),
+                )
+                .unwrap();
+                if last {
+                    assert_eq!(frame.unwrap().annex_b, vec![1; frame_size]);
+                } else {
+                    assert!(frame.is_none());
+                }
+                write_video_credit(&mut cable).await.unwrap();
+            }
             active.wait().await.unwrap();
             let (_, bytes) = read_mux(&mut cable).await;
             assert_eq!(UsbVideoHeader::decode(&bytes).unwrap().frame_id, 3);

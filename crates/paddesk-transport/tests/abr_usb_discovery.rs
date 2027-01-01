@@ -71,6 +71,85 @@ fn abr_holds_on_jitter_then_increases_after_five_good_reports() {
     assert_eq!(lan.settings().bitrate_kbps, 120_000);
 }
 
+#[test]
+fn abr_for_mode_enforces_high_dpi_floor_and_recovers_with_high_res_decode_latency() {
+    let mut usb = AbrController::for_mode(AbrLink::Usb, 120_000, 2880, 1800, 120);
+    assert_eq!(usb.min_kbps(), 24_000);
+    assert_eq!(usb.max_kbps(), 120_000);
+    let mut congested = telemetry();
+    congested.queue_depth = 2;
+    for _ in 0..20 {
+        usb.update(&congested);
+    }
+    assert_eq!(usb.settings().bitrate_kbps, 24_000);
+    assert_eq!(usb.settings().fec_parity_ratio, 0.0);
+
+    // 14 ms decode latency is normal for 2880x1800 hardware decode and must not stall recovery.
+    let mut steady = telemetry();
+    steady.decode_avg_us = 14_000;
+    for _ in 0..3 {
+        usb.update(&steady);
+    }
+    assert!(
+        usb.settings().bitrate_kbps > 24_000,
+        "expected USB ABR recovery at 14 ms decode latency, got {}",
+        usb.settings().bitrate_kbps
+    );
+    assert_eq!(usb.last_reason(), "recover");
+
+    // Low user target bitrate must not be inflated above target by the floor.
+    let low = AbrController::for_mode(AbrLink::Lan, 12_000, 2880, 1800, 60);
+    assert_eq!(low.min_kbps(), 12_000);
+}
+
+#[test]
+fn abr_ignores_idle_lan_rtt_spikes() {
+    let mut abr = AbrController::for_mode(AbrLink::Lan, 12_000, 1920, 1200, 60);
+    let mut report = telemetry();
+    report.rx_kbps = 0;
+    for rtt_us in [5_000, 25_000, 45_000, 65_000, 5_000, 25_000, 45_000] {
+        report.rtt_us = rtt_us;
+        let settings = abr.update_with_tx(&report, 0);
+        assert_eq!(settings.bitrate_kbps, 12_000);
+        assert_eq!(settings.fec_parity_ratio, 0.0);
+    }
+}
+
+#[test]
+fn abr_backs_off_after_three_active_lan_rtt_rises() {
+    let mut abr = AbrController::for_mode(AbrLink::Lan, 12_000, 1920, 1200, 60);
+    let mut report = telemetry();
+    report.rx_kbps = 11_500;
+    for rtt_us in [5_000, 17_000, 30_000] {
+        report.rtt_us = rtt_us;
+        assert_eq!(abr.update_with_tx(&report, 12_000).bitrate_kbps, 12_000);
+    }
+    report.rtt_us = 31_000;
+    let settings = abr.update_with_tx(&report, 12_000);
+    assert_eq!(settings.bitrate_kbps, 9_000);
+    assert_eq!(settings.fec_parity_ratio, 0.20);
+    assert_eq!(abr.last_reason(), "rtt_rise");
+}
+
+#[test]
+fn abr_treats_a_stalled_send_as_active_traffic() {
+    let mut abr = AbrController::for_mode(AbrLink::Lan, 12_000, 1920, 1200, 60);
+    let mut report = telemetry();
+    report.rx_kbps = 0;
+    for rtt_us in [5_000, 15_000, 25_000] {
+        report.rtt_us = rtt_us;
+        assert_eq!(
+            abr.update_with_activity(&report, 0, true).bitrate_kbps,
+            12_000
+        );
+    }
+    report.rtt_us = 35_000;
+    let settings = abr.update_with_activity(&report, 0, true);
+    assert_eq!(settings.bitrate_kbps, 9_000);
+    assert_eq!(settings.fec_parity_ratio, 0.20);
+    assert_eq!(abr.last_reason(), "rtt_rise");
+}
+
 fn video(frame_id: u32, vflags: VideoFlags) -> UsbMuxFrame {
     let annex_b = [0, 0, 1, 13, 0, 0];
     let header = UsbVideoHeader {
